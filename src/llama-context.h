@@ -119,8 +119,9 @@ struct llama_context {
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
+    void set_state(const std::vector<float> & state_array);
 
-    void set_state(const std::vector<float>& state_array);
+    void          set_pi05_vision_embeddings(ggml_tensor * tensor) { cross.pi05_vision_embeddings = tensor; }
     const float * get_pi0_state() const;
     int32_t get_pi0_state_size() const;
     const float * get_pi0_action_input() const;
@@ -400,6 +401,7 @@ private:
         ggml_tensor *               action = nullptr;
         ggml_tensor *               time = nullptr;
         int64_t                     kv_tokens = 0;
+        bool                        time_uploaded = false;
     };
 
     pi0_encoded_kv_gpu_storage pi0_enc_kv_gpu;

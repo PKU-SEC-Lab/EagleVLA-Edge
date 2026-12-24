@@ -69,6 +69,7 @@ enum llm_norm_type {
 
 // TODO: tmp - need something better to pass the data from the encoder to the decoder
 struct llama_cross {
+    ggml_tensor * pi05_vision_embeddings = nullptr;  // borrowed only during encode()
     // the output embeddings from the encoder as a ggml tensor
     // TODO: this needs more work to be correct, for now copy the embeddings data to host memory
     //       ref: https://github.com/ggml-org/llama.cpp/pull/11213#discussion_r1969892524
@@ -194,17 +195,19 @@ public:
 
 class llm_graph_input_embd_pi0 : public llm_graph_input_i {
     public:
-        llm_graph_input_embd_pi0()          = default;
-        virtual ~llm_graph_input_embd_pi0() = default;
-    
-        void set_input(const llama_ubatch * ubatch) override;
-    
-        bool can_reuse(const llm_graph_params & params) override;
-    
-        ggml_tensor * tokens = nullptr; // I32 [n_batch]
-        ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-        ggml_tensor * embd2   = nullptr; // F32 [n_embd, n_batch]
-        ggml_tensor * embd3   = nullptr; // F32 [n_embd, n_batch]
+
+      llm_graph_input_embd_pi0()          = default;
+      const llama_cross * cross           = nullptr;
+      virtual ~llm_graph_input_embd_pi0() = default;
+
+      void set_input(const llama_ubatch * ubatch) override;
+
+      bool can_reuse(const llm_graph_params & params) override;
+
+      ggml_tensor * tokens = nullptr;  // I32 [n_batch]
+      ggml_tensor * embd   = nullptr;  // F32 [n_embd, n_batch]
+      ggml_tensor * embd2  = nullptr;  // F32 [n_embd, n_batch]
+      ggml_tensor * embd3  = nullptr;  // F32 [n_embd, n_batch]
     };
 // llm_graph_input_pos_bucket(const llama_hparams & hparams) : hparams(hparams) {}
 //     virtual ~llm_graph_input_pos_bucket() = default;
@@ -440,6 +443,7 @@ class llm_graph_input_attn_no_cache_pi0 : public llm_graph_input_i {
         ~llm_graph_input_attn_no_cache_pi0() = default;
     
         void set_input(const llama_ubatch * ubatch) override;
+        bool can_reuse(const llm_graph_params & params) override;
 
         bool is_static_input() const override { return true; }
     

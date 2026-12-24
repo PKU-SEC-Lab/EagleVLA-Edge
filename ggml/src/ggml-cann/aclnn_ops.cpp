@@ -2189,8 +2189,41 @@ static void ggml_cann_mat_mul_fp(ggml_backend_cann_context & ctx, ggml_tensor * 
 
     switch (n_dims) {
         case 2:
-            GGML_CANN_CALL_ACLNN_OP(ctx, Mm, acl_input_tensor.get(), acl_weight_tensor.get(), acl_dst.get(), 2);
-            break;
+            {
+                if (std::strcmp(dst->name, "pi05k_ae_qk") == 0 || std::strcmp(dst->name, "pi05k_ae_pv") == 0) {
+                    // Retain the original broadcast attention's Matmul API and
+                    // cubeMathType=1 rather than the generic 2-D Mm policy=2.
+                    GGML_ASSERT(input->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
+                                dst->type == GGML_TYPE_F32);
+                    GGML_CANN_CALL_ACLNN_OP(ctx, Matmul, acl_input_tensor.get(), acl_weight_tensor.get(), acl_dst.get(),
+                                            1);
+                    break;
+                }
+                // mixed F32/F16 Mm in baseline internally writes
+                // F16 then casts to F32. Explicit F16 inputs otherwise select a
+                // direct F32 output kernel. Preserve baseline rounding while only
+                // sharing the input conversion, for specifically tagged PI0.5 nodes.
+                const bool shared_pi05_input = std::strcmp(input->name, "pi05k_norm_f16") == 0 ||
+                                               strncmp(input->name, "pi05_ae_shared_", 15) == 0 ||
+                                               strncmp(input->name, "pi05_prefix_shared_", 19) == 0;
+                if (shared_pi05_input && input->type == GGML_TYPE_F16 && weight->type == GGML_TYPE_F16 &&
+                    dst->type == GGML_TYPE_F32) {
+                    GGML_ASSERT(ggml_is_contiguous(dst));
+                    ggml_cann_pool_alloc half_output(ctx.pool(), ggml_nelements(dst) * sizeof(ggml_fp16_t));
+                    size_t               half_nb[GGML_MAX_DIMS * 2];
+                    for (int d = 0; d < n_dims; ++d) {
+                        half_nb[d] = bcast_dst_nb[d] / 2;
+                    }
+                    auto acl_half = ggml_cann_create_tensor(half_output.get(), ACL_FLOAT16, sizeof(ggml_fp16_t),
+                                                            bcast_dst_ne, half_nb, n_dims);
+                    GGML_CANN_CALL_ACLNN_OP(ctx, Mm, acl_input_tensor.get(), acl_weight_tensor.get(), acl_half.get(),
+                                            2);
+                    aclnn_cast(ctx, acl_half.get(), acl_dst.get(), ACL_FLOAT);
+                } else {
+                    GGML_CANN_CALL_ACLNN_OP(ctx, Mm, acl_input_tensor.get(), acl_weight_tensor.get(), acl_dst.get(), 2);
+                }
+                break;
+            }
         case 3:
             GGML_CANN_CALL_ACLNN_OP(ctx, BatchMatMul, acl_input_tensor.get(), acl_weight_tensor.get(), acl_dst.get(),
                                     2);
@@ -2473,6 +2506,10 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
                                   bool                        is_imrope,
                                   bool                        indep_sects,
                                   int64_t                     rope_dims) {
+    // Prepared outside capture using the original CANN arithmetic.
+    if ((ctx.ae_rope_active && ctx.ae_rope_ready) || (ctx.prefix_rope_active && ctx.prefix_rope_ready)) {
+        return;
+    }
     ggml_tensor * src1 = dst->src[1];  // position
     ggml_tensor * src2 = dst->src[2];  // freq_factors
 
@@ -2480,9 +2517,9 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     int64_t position_length    = dst->ne[2];
 
     // TODO: check theta_scale_length and position_length.
-    if (src2 == nullptr && ctx.rope_cache.cached &&
-        ctx.rope_cache.equal(theta_scale_length, position_length, ext_factor, theta_scale, freq_scale, attn_factor,
-                             is_neox, indep_sects, mrope_used, is_imrope, sections)) {
+    if (src2 == nullptr && ctx.current_rope_cache().cached &&
+        ctx.current_rope_cache().equal(theta_scale_length, position_length, ext_factor, theta_scale, freq_scale,
+                                       attn_factor, is_neox, indep_sects, mrope_used, is_imrope, sections)) {
         // use cache.
         return;
     }
@@ -2513,65 +2550,67 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     // Step1.1: prepare theta_scale exponent. if this exponent updated, should update theta_scale_tensor.
     acl_tensor_ptr acl_theta_scale_tensor;
     bool           theta_scale_updated = false;
-    if (ctx.rope_cache.theta_scale_length != theta_scale_length || ctx.rope_cache.theta_scale != theta_scale ||
-        ctx.rope_cache.indep_sects != indep_sects) {
+    if (ctx.current_rope_cache().theta_scale_length != theta_scale_length ||
+        ctx.current_rope_cache().theta_scale != theta_scale || ctx.current_rope_cache().indep_sects != indep_sects) {
         theta_scale_updated = true;
-        if (ctx.rope_cache.theta_scale_exp_host != nullptr) {
-            free(ctx.rope_cache.theta_scale_exp_host);
+        if (ctx.current_rope_cache().theta_scale_exp_host != nullptr) {
+            free(ctx.current_rope_cache().theta_scale_exp_host);
         }
-        ctx.rope_cache.theta_scale_exp_host = (float *) malloc(theta_scale_length * sizeof(float));
-        GGML_ASSERT(ctx.rope_cache.theta_scale_exp_host != nullptr);
+        ctx.current_rope_cache().theta_scale_exp_host = (float *) malloc(theta_scale_length * sizeof(float));
+        GGML_ASSERT(ctx.current_rope_cache().theta_scale_exp_host != nullptr);
         if (!indep_sects) {
-            ctx.rope_cache.theta_scale_exp_host[0] = 1;
+            ctx.current_rope_cache().theta_scale_exp_host[0] = 1;
             for (int i = 1; i < theta_scale_length; i++) {
-                ctx.rope_cache.theta_scale_exp_host[i] = ctx.rope_cache.theta_scale_exp_host[i - 1] * theta_scale;
+                ctx.current_rope_cache().theta_scale_exp_host[i] =
+                    ctx.current_rope_cache().theta_scale_exp_host[i - 1] * theta_scale;
             }
         } else {
             int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
             int sec_w     = sections[1] + sections[0];
             int sec_e     = sections[2] + sec_w;
 
-            ctx.rope_cache.theta_scale_exp_host[0] = 1;
+            ctx.current_rope_cache().theta_scale_exp_host[0] = 1;
             for (int i = 1; i < theta_scale_length; i++) {
                 int sector = i % sect_dims;
                 if (sector == 0 || sector == sections[0] || sector == sec_w || sector == sec_e) {
-                    ctx.rope_cache.theta_scale_exp_host[i] = 1;
+                    ctx.current_rope_cache().theta_scale_exp_host[i] = 1;
                     continue;
                 }
-                ctx.rope_cache.theta_scale_exp_host[i] = ctx.rope_cache.theta_scale_exp_host[i - 1] * theta_scale;
+                ctx.current_rope_cache().theta_scale_exp_host[i] =
+                    ctx.current_rope_cache().theta_scale_exp_host[i - 1] * theta_scale;
             }
         }
 
-        if (ctx.rope_cache.theta_scale_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.rope_cache.theta_scale_cache));
+        if (ctx.current_rope_cache().theta_scale_cache != nullptr) {
+            ACL_CHECK(aclrtFree(ctx.current_rope_cache().theta_scale_cache));
         }
-        ACL_CHECK(aclrtMalloc(&ctx.rope_cache.theta_scale_cache, theta_scale_length * sizeof(float),
+        ACL_CHECK(aclrtMalloc(&ctx.current_rope_cache().theta_scale_cache, theta_scale_length * sizeof(float),
                               ACL_MEM_MALLOC_HUGE_FIRST));
 
-        ACL_CHECK(aclrtMemcpyAsync(ctx.rope_cache.theta_scale_cache, theta_scale_length * sizeof(float),
-                                   ctx.rope_cache.theta_scale_exp_host, theta_scale_length * sizeof(float),
+        ACL_CHECK(aclrtMemcpyAsync(ctx.current_rope_cache().theta_scale_cache, theta_scale_length * sizeof(float),
+                                   ctx.current_rope_cache().theta_scale_exp_host, theta_scale_length * sizeof(float),
                                    ACL_MEMCPY_HOST_TO_DEVICE, ctx.stream()));
     }
-    acl_theta_scale_tensor = ggml_cann_create_tensor(ctx.rope_cache.theta_scale_cache, ACL_FLOAT, sizeof(float),
-                                                     theta_scale_ne, theta_scale_nb, 1);
+    acl_theta_scale_tensor = ggml_cann_create_tensor(ctx.current_rope_cache().theta_scale_cache, ACL_FLOAT,
+                                                     sizeof(float), theta_scale_ne, theta_scale_nb, 1);
 
     // Step1.2: prepare rope_yarn_ramp, if this part updated, should update theta_scale_tensor.
     // TODO: acl_yarn_ramp_tensor use rope cache.
     bool           yarn_ramp_tensor_updated = false;
     acl_tensor_ptr acl_yarn_ramp_tensor;
-    if (ext_factor != 0 && (theta_scale_updated || ctx.rope_cache.theta_scale_length != theta_scale_length ||
-                            ctx.rope_cache.freq_scale != freq_scale)) {
+    if (ext_factor != 0 && (theta_scale_updated || ctx.current_rope_cache().theta_scale_length != theta_scale_length ||
+                            ctx.current_rope_cache().freq_scale != freq_scale)) {
         yarn_ramp_tensor_updated = true;
-        if (ctx.rope_cache.yarn_ramp_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.rope_cache.yarn_ramp_cache));
+        if (ctx.current_rope_cache().yarn_ramp_cache != nullptr) {
+            ACL_CHECK(aclrtFree(ctx.current_rope_cache().yarn_ramp_cache));
         }
-        ACL_CHECK(aclrtMalloc(&ctx.rope_cache.yarn_ramp_cache, theta_scale_length * sizeof(float),
+        ACL_CHECK(aclrtMalloc(&ctx.current_rope_cache().yarn_ramp_cache, theta_scale_length * sizeof(float),
                               ACL_MEM_MALLOC_HUGE_FIRST));
         // -rope_yarn_ramp
         // const float y = (i0 / 2 - low) / MAX(0.001f, high - low);
         // return MIN(1, MAX(0, y)) - 1;
-        acl_yarn_ramp_tensor      = ggml_cann_create_tensor(ctx.rope_cache.yarn_ramp_cache, ACL_FLOAT, sizeof(float),
-                                                            theta_scale_ne, theta_scale_nb, 1);
+        acl_yarn_ramp_tensor      = ggml_cann_create_tensor(ctx.current_rope_cache().yarn_ramp_cache, ACL_FLOAT,
+                                                            sizeof(float), theta_scale_ne, theta_scale_nb, 1);
         float          zero_value = 0, one_value = 1;
         float          denom_safe_value = MAX(0.001f, corr_dims[1] - corr_dims[0]);
         acl_scalar_ptr low              = ggml_cann_create_scalar(&corr_dims[0], aclDataType::ACL_FLOAT);
@@ -2602,8 +2641,8 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
         GGML_CANN_CALL_ACLNN_OP(ctx, InplaceMuls, acl_yarn_ramp_tensor.get(), freq_scale_1_sc.get());
         GGML_CANN_CALL_ACLNN_OP(ctx, InplaceAdds, acl_yarn_ramp_tensor.get(), freq_scale_sc.get(), one.get());
     } else {
-        acl_yarn_ramp_tensor = ggml_cann_create_tensor(ctx.rope_cache.yarn_ramp_cache, ACL_FLOAT, sizeof(float),
-                                                       theta_scale_ne, theta_scale_nb, 1);
+        acl_yarn_ramp_tensor = ggml_cann_create_tensor(ctx.current_rope_cache().yarn_ramp_cache, ACL_FLOAT,
+                                                       sizeof(float), theta_scale_ne, theta_scale_nb, 1);
     }
     // Step 1.3: update theta_scale_tensor according to ext_factor or freq_scale.
     if (ext_factor != 0) {
@@ -2612,7 +2651,7 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
             aclnn_mul(ctx, acl_theta_scale_tensor.get(), acl_yarn_ramp_tensor.get());
         }
     } else {
-        if (freq_scale != 1 && (ctx.rope_cache.freq_scale != freq_scale || theta_scale_updated)) {
+        if (freq_scale != 1 && (ctx.current_rope_cache().freq_scale != freq_scale || theta_scale_updated)) {
             theta_scale_updated = true;
             aclnn_muls(ctx, acl_theta_scale_tensor.get(), freq_scale, nullptr, true);
         }
@@ -2620,21 +2659,24 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
 
     // Nothing changed, use cache.
     if (!theta_scale_updated) {
-        acl_theta_scale_tensor = ggml_cann_create_tensor(ctx.rope_cache.theta_scale_cache, ACL_FLOAT, sizeof(float),
-                                                         theta_scale_ne, theta_scale_nb, GGML_MAX_DIMS);
+        acl_theta_scale_tensor = ggml_cann_create_tensor(ctx.current_rope_cache().theta_scale_cache, ACL_FLOAT,
+                                                         sizeof(float), theta_scale_ne, theta_scale_nb, GGML_MAX_DIMS);
     }
 
     // Step 1.4: prepare select index if mrope
     acl_tensor_ptr position_select_index_tensor;
     if (mrope_used) {
-        if (ctx.rope_cache.sections[0] != sections[0] || ctx.rope_cache.sections[1] != sections[1] ||
-            ctx.rope_cache.sections[2] != sections[2] || ctx.rope_cache.sections[3] != sections[3] ||
-            ctx.rope_cache.theta_scale_length != theta_scale_length || ctx.rope_cache.is_imrope != is_imrope) {
-            if (ctx.rope_cache.position_select_index_host != nullptr) {
-                free(ctx.rope_cache.position_select_index_host);
+        if (ctx.current_rope_cache().sections[0] != sections[0] ||
+            ctx.current_rope_cache().sections[1] != sections[1] ||
+            ctx.current_rope_cache().sections[2] != sections[2] ||
+            ctx.current_rope_cache().sections[3] != sections[3] ||
+            ctx.current_rope_cache().theta_scale_length != theta_scale_length ||
+            ctx.current_rope_cache().is_imrope != is_imrope) {
+            if (ctx.current_rope_cache().position_select_index_host != nullptr) {
+                free(ctx.current_rope_cache().position_select_index_host);
             }
-            ctx.rope_cache.position_select_index_host = (int *) malloc(theta_scale_length * sizeof(int));
-            GGML_ASSERT(ctx.rope_cache.position_select_index_host != nullptr);
+            ctx.current_rope_cache().position_select_index_host = (int *) malloc(theta_scale_length * sizeof(int));
+            GGML_ASSERT(ctx.current_rope_cache().position_select_index_host != nullptr);
             int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
             int sec_w     = sections[1] + sections[0];
             int sec_e     = sections[2] + sec_w;
@@ -2644,40 +2686,40 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
 
                 if (is_imrope) {  // qwen3vl apply interleaved mrope
                     if (sector % 3 == 1 && sector < 3 * sections[1]) {
-                        ctx.rope_cache.position_select_index_host[i] = 1;
+                        ctx.current_rope_cache().position_select_index_host[i] = 1;
                     } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
-                        ctx.rope_cache.position_select_index_host[i] = 2;
+                        ctx.current_rope_cache().position_select_index_host[i] = 2;
                     } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
-                        ctx.rope_cache.position_select_index_host[i] = 0;
+                        ctx.current_rope_cache().position_select_index_host[i] = 0;
                     } else {
-                        ctx.rope_cache.position_select_index_host[i] = 3;
+                        ctx.current_rope_cache().position_select_index_host[i] = 3;
                     }
                 } else {
                     if (sector >= sections[0] && sector < sec_w) {
-                        ctx.rope_cache.position_select_index_host[i] = 1;
+                        ctx.current_rope_cache().position_select_index_host[i] = 1;
                     } else if (sector >= sec_w && sector < sec_e) {
-                        ctx.rope_cache.position_select_index_host[i] = 2;
+                        ctx.current_rope_cache().position_select_index_host[i] = 2;
                     } else if (sector >= sec_e) {
-                        ctx.rope_cache.position_select_index_host[i] = 3;
+                        ctx.current_rope_cache().position_select_index_host[i] = 3;
                     } else {
-                        ctx.rope_cache.position_select_index_host[i] = 0;
+                        ctx.current_rope_cache().position_select_index_host[i] = 0;
                     }
                 }
             }
 
-            if (ctx.rope_cache.position_select_index != nullptr) {
-                ACL_CHECK(aclrtFree(ctx.rope_cache.position_select_index));
+            if (ctx.current_rope_cache().position_select_index != nullptr) {
+                ACL_CHECK(aclrtFree(ctx.current_rope_cache().position_select_index));
             }
-            ACL_CHECK(aclrtMalloc(&ctx.rope_cache.position_select_index, theta_scale_length * sizeof(int),
+            ACL_CHECK(aclrtMalloc(&ctx.current_rope_cache().position_select_index, theta_scale_length * sizeof(int),
                                   ACL_MEM_MALLOC_HUGE_FIRST));
 
-            ACL_CHECK(aclrtMemcpyAsync(ctx.rope_cache.position_select_index, theta_scale_length * sizeof(int),
-                                       ctx.rope_cache.position_select_index_host, theta_scale_length * sizeof(int),
-                                       ACL_MEMCPY_HOST_TO_DEVICE, ctx.stream()));
+            ACL_CHECK(aclrtMemcpyAsync(ctx.current_rope_cache().position_select_index, theta_scale_length * sizeof(int),
+                                       ctx.current_rope_cache().position_select_index_host,
+                                       theta_scale_length * sizeof(int), ACL_MEMCPY_HOST_TO_DEVICE, ctx.stream()));
         }
 
-        position_select_index_tensor = ggml_cann_create_tensor(ctx.rope_cache.position_select_index, ACL_INT32,
-                                                               sizeof(int), theta_scale_ne, theta_scale_nb, 1);
+        position_select_index_tensor = ggml_cann_create_tensor(
+            ctx.current_rope_cache().position_select_index, ACL_INT32, sizeof(int), theta_scale_ne, theta_scale_nb, 1);
     }
 
     // Step2: divide by freq_factors
@@ -2774,19 +2816,19 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
 
     // Step5: calculate sin cos.
     // init sin_repeat && cos_repeat, only to accelerate first layer on each device
-    if (position_length > ctx.rope_cache.position_length) {
-        ctx.rope_cache.position_length = position_length;
-        if (ctx.rope_cache.sin_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.rope_cache.sin_cache));
+    if (position_length > ctx.current_rope_cache().position_length) {
+        ctx.current_rope_cache().position_length = position_length;
+        if (ctx.current_rope_cache().sin_cache != nullptr) {
+            ACL_CHECK(aclrtFree(ctx.current_rope_cache().sin_cache));
         }
-        if (ctx.rope_cache.cos_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.rope_cache.cos_cache));
+        if (ctx.current_rope_cache().cos_cache != nullptr) {
+            ACL_CHECK(aclrtFree(ctx.current_rope_cache().cos_cache));
         }
         int64_t repeat_theta_length = theta_scale_length * position_length * 2;
-        ACL_CHECK(
-            aclrtMalloc(&ctx.rope_cache.sin_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
-        ACL_CHECK(
-            aclrtMalloc(&ctx.rope_cache.cos_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&ctx.current_rope_cache().sin_cache, repeat_theta_length * sizeof(float),
+                              ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&ctx.current_rope_cache().cos_cache, repeat_theta_length * sizeof(float),
+                              ACL_MEM_MALLOC_HUGE_FIRST));
     }
 
     // sin/cos
@@ -2818,10 +2860,10 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
         sin_reshape_nb[i] = sin_reshape_nb[i - 1] * sin_reshape_ne[i - 1];
     }
-    acl_tensor_ptr acl_sin_repeat_tensor = ggml_cann_create_tensor(ctx.rope_cache.sin_cache, ACL_FLOAT, sizeof(float),
-                                                                   sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
-    acl_tensor_ptr acl_cos_repeat_tensor = ggml_cann_create_tensor(ctx.rope_cache.cos_cache, ACL_FLOAT, sizeof(float),
-                                                                   sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
+    acl_tensor_ptr acl_sin_repeat_tensor = ggml_cann_create_tensor(
+        ctx.current_rope_cache().sin_cache, ACL_FLOAT, sizeof(float), sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
+    acl_tensor_ptr acl_cos_repeat_tensor = ggml_cann_create_tensor(
+        ctx.current_rope_cache().cos_cache, ACL_FLOAT, sizeof(float), sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
 
     // Step 6: repeat
     if (is_neox) {
@@ -2839,9 +2881,9 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     }
 
     // Update cached value.
-    ctx.rope_cache.cached = true;
-    ctx.rope_cache.set(theta_scale_length, position_length, ext_factor, theta_scale, freq_scale, attn_factor, is_neox,
-                       indep_sects, mrope_used, is_imrope, sections);
+    ctx.current_rope_cache().cached = true;
+    ctx.current_rope_cache().set(theta_scale_length, position_length, ext_factor, theta_scale, freq_scale, attn_factor,
+                                 is_neox, indep_sects, mrope_used, is_imrope, sections);
 }
 
 #ifdef __cplusplus
@@ -2935,10 +2977,10 @@ void ggml_cann_rope(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
         sin_reshape_nb[i] = sin_reshape_nb[i - 1] * sin_reshape_ne[i - 1];
     }
-    acl_tensor_ptr acl_sin_reshape_tensor = ggml_cann_create_tensor(ctx.rope_cache.sin_cache, ACL_FLOAT, sizeof(float),
-                                                                    sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
-    acl_tensor_ptr acl_cos_reshape_tensor = ggml_cann_create_tensor(ctx.rope_cache.cos_cache, ACL_FLOAT, sizeof(float),
-                                                                    sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
+    acl_tensor_ptr acl_sin_reshape_tensor = ggml_cann_create_tensor(
+        ctx.current_rope_cache().sin_cache, ACL_FLOAT, sizeof(float), sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
+    acl_tensor_ptr acl_cos_reshape_tensor = ggml_cann_create_tensor(
+        ctx.current_rope_cache().cos_cache, ACL_FLOAT, sizeof(float), sin_reshape_ne, sin_reshape_nb, GGML_MAX_DIMS);
 
     acl_tensor_ptr acl_src = ggml_cann_create_tensor(src0);
     acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst);
@@ -3272,7 +3314,7 @@ void ggml_cann_rope_cache_preload(ggml_backend_cann_context & ctx, ggml_tensor *
     // into the captured graph.  The cache metadata (theta_scale_length,
     // theta_scale, sections, position_length, etc.) remains set, which causes
     // all host-to-device copy and malloc/free branches to be skipped.
-    ctx.rope_cache.cached = false;
+    ctx.current_rope_cache().cached = false;
 }
 
 void ggml_cann_argmax(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
@@ -4433,4 +4475,3 @@ void ggml_cann_gated_linear_attn(ggml_backend_cann_context & ctx, ggml_tensor * 
         }
     }
 }
-

@@ -1058,6 +1058,8 @@ extern "C" {
     LLAMA_API int32_t llama_get_pi0_action_dim(struct llama_context * ctx);
     LLAMA_API int32_t llama_get_pi0_action_steps(struct llama_context * ctx);
     LLAMA_API void llama_set_pi0_state(struct llama_context * ctx, const float * state_array, size_t size);
+    // Borrowed device tensor; producer must complete and remain alive through encode().
+    LLAMA_API void          llama_set_pi05_vision_embeddings(struct llama_context * ctx, struct ggml_tensor * tensor);
 
     // GR00T N1.7 action interface. The returned action is laid out as
     // [action_steps, action_dim] and remains owned by the context.

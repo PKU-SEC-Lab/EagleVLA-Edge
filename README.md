@@ -23,7 +23,7 @@
     <a href="#real-world-demo">Demo</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#gr00t-n17-c-api-and-server">GR00T APIs</a> ·
-    <a href="#performance-on-rtx-4090-jetson-orin-and-thor">Performance</a> ·
+    <a href="#pi05-inference-latency">Performance</a> ·
     <a href="docs/model_conversion.md">Model Conversion</a> ·
     <a href="docs/foreground_server_usage.md">Server API</a> ·
     <a href="#citation">Citation</a>
@@ -152,6 +152,10 @@ The runtime expects two matching files:
 Convert a PI0 or PI0.5 checkpoint by following [Model Preparation](https://github.com/PKU-SEC-Lab/EagleVLA-Edge/blob/master/docs/model_conversion.md), or download the ready-to-use GGUF checkpoints directly from [Hugging Face](https://huggingface.co/diantoudefengshan/EagleVLA-GGUF).
 
 ### 3. Start the foreground server
+
+For Ascend 950, follow the [PI0.5 GGML-CANN guide](docs/pi05-ascend.md) to
+build the Ascend C kernels, prepare the static operator package and run the
+two-camera foreground server.
 
 The default CUDA configuration below targets a matching **PI0.5 FP16** model
 and projector, with persistent graphs, GPU prefix KV reuse, unroll, shared
@@ -641,34 +645,65 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 
 
 
-## Performance on RTX 4090, Jetson Orin and Thor
+## PI0.5 inference latency
 
-### PI0.5 on NVIDIA RTX 4090 (P50, ms)
+Median latency (P50) in milliseconds. The NVIDIA results come from the
+[upstream benchmarks](https://github.com/PKU-SEC-Lab/EagleVLA-Edge/blob/619e92e878a25df3e9cc0ce87b8f3a61283146e7/README.md#performance-on-rtx-4090-jetson-orin-and-thor).
+The Ascend runs used a separate test setup. The results do not establish
+a matched cross-device speedup.
 
-| Runtime configuration | ViT | LLM | Action Expert | Total |
-|---|---:|---:|---:|---:|
+### Jetson Orin
+
+| Method | ViT (ms) | LLM / Prefix (ms) | Action Expert (ms) | Total (ms) |
+|:---|---:|---:|---:|---:|
+| + Graph reuse | 71.9 | 196.9 | 143.9 | 412.9 |
+| + Final optimized configuration | 66.6 | 137.0 | 67.6 | **271.1** |
+
+### Jetson Thor
+
+| Method | ViT (ms) | LLM / Prefix (ms) | Action Expert (ms) | Total (ms) |
+|:---|---:|---:|---:|---:|
+| + Graph reuse | 32.0 | 92.3 | 115.7 | 240.0 |
+| + Final optimized configuration | 29.0 | 54.9 | 48.9 | **132.8** |
+
+### NVIDIA RTX 4090
+
+| Method | ViT (ms) | LLM / Prefix (ms) | Action Expert (ms) | Total (ms) |
+|:---|---:|---:|---:|---:|
 | Naive PI0.5 | 32.3 | 34.5 | 96.2 | 162.9 |
 | + Graph reuse | 10.8 | 31.3 | 78.6 | 121.2 |
 | + Intermediate buffer, GPU KV, and unroll | 10.5 | 22.5 | 25.7 | 58.5 |
-| + time cache, and GEMM tuning (PR #6) | **10.3** | **21.2** | **20.1** | **51.7** |
+| + Time cache and GEMM tuning (PR #6) | **10.3** | **21.2** | **20.1** | **51.7** |
 
-### PI0.5 on NVIDIA Jetson Orin (P50, ms)
+### Ascend 950
 
-| Runtime configuration | ViT | LLM | Action Expert | Total |
-|---|---:|---:|---:|---:|
-| Naive PI0.5 | 152.3 | 631.0 | 536.8 | 1420.8 |
-| + Graph reuse | 71.9 | 196.9 | 143.9 | 412.9 |
-| + Intermediate buffer, GPU KV, and unroll | 71.9 | 194.8 | 107.8 | 374.5 |
-| + time cache, and GEMM tuning (PR #6) | **66.6** | **137.0** | **67.6** | **271.1** |
+| Method | ViT (ms) | LLM / Prefix (ms) | Action Expert (ms) | Total (ms) |
+|:---|---:|---:|---:|---:|
+| llama.cpp baseline | 20.69 | 29.67 | 143.16 | 198.24 |
+| + Graph reuse | 19.80 | 28.15 | 44.68 | 95.88 |
+| + Dataflow and kernel optimizations | **12.06** | **15.82** | **14.04** | **41.91** |
 
-### PI0.5 on NVIDIA Jetson Thor (P50, ms)
+The Ascend rows report earlier runs on a shared Ascend950DT_9574 with CANN
+9.3.0 and a fixed LIBERO-Spatial task 0 observation. The first two rows used
+400 measured requests each. The optimized run used 100 measured requests
+and a private static operator package. **41.91 ms** is the median of the
+per-request sums of ViT, prefix and action generation times, excluding HTTP.
+See the [measurement protocol](docs/pi05-ascend.md#measurement-protocol)
+for warmup, tail latency and reproduction limits.
 
-| Runtime configuration | ViT | LLM | Action Expert | Total |
-|---|---:|---:|---:|---:|
-| Naive PI0.5 | 61.7 | 187.0 | 209.2 | 457.9 |
-| + Graph reuse | 32.0 | 92.3 | 115.7 | 240.0 |
-| + Intermediate buffer, GPU KV, and unroll | 32.0 | 91.3 | 79.5 | 202.8 |
-| + time cache, and GEMM tuning (PR #6) | **29.0** | **54.9** | **48.9** | **132.8** |
+<details>
+<summary>Additional Jetson measurements from the upstream benchmarks</summary>
+
+| Method | ViT (ms) | LLM / Prefix (ms) | Action Expert (ms) | Total (ms) |
+|:---|---:|---:|---:|---:|
+| Orin · Naive PI0.5 | 152.3 | 631.0 | 536.8 | 1420.8 |
+| Orin · Intermediate buffer, GPU KV, and unroll | 71.9 | 194.8 | 107.8 | 374.5 |
+| Thor · Naive PI0.5 | 61.7 | 187.0 | 209.2 | 457.9 |
+| Thor · Intermediate buffer, GPU KV, and unroll | 32.0 | 91.3 | 79.5 | 202.8 |
+
+The final Jetson configurations also use time caching and GEMM tuning (PR #6).
+
+</details>
 
 
 ## Documentation

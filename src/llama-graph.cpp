@@ -263,25 +263,39 @@ void llm_graph_input_embd_pi0::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(tokens, ubatch->token + token_start, 0, (n_tokens-token_start)*ggml_element_size(tokens));
     }
 
-    if (img_num>0&& ubatch->embd) {
-        const int64_t n_embd   = embd->ne[0];
-        const int64_t n_tokens = ubatch->single_img_token_num;
+    auto upload_image = [&](ggml_tensor * dst, const float * host, int image) {
+        auto *       source = cross ? cross->pi05_vision_embeddings : nullptr;
+        const size_t bytes  = ggml_nbytes(dst);
+        if (!source) {
+            ggml_backend_tensor_set(dst, host, 0, bytes);
+            return;
+        }
+        GGML_ASSERT(img_num == 2 && source->type == GGML_TYPE_F32 && ggml_is_contiguous(source));
+        GGML_ASSERT(source->ne[0] == dst->ne[0] && ggml_nelements(source) == int64_t(img_num) * ggml_nelements(dst));
+        GGML_ASSERT(source->buffer && dst->buffer && !ggml_backend_buffer_is_host(source->buffer));
+        // The scheduler normally puts inputs on CPU. Pin eligible image inputs
+        // at graph build below; generic tensor_copy remains a correct fallback
+        // if a previously cached graph uses a different destination buffer.
 
-        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
+        // A short-lived tensor descriptor views this camera's contiguous slice.
+        ggml_tensor view        = *dst;
+        view.buffer             = source->buffer;
+        view.data               = static_cast<char *>(source->data) + image * bytes;
+        view.view_src           = nullptr;
+        view.view_offs          = 0;
+        ggml_backend_tensor_copy(&view, dst);
+    };
+
+    if (img_num > 0 && ubatch->embd) {
+        upload_image(embd, ubatch->embd, 0);
     }
 
     if (img_num>1&& ubatch->embd2) {
-        const int64_t n_embd   = embd2->ne[0];
-        const int64_t n_tokens = ubatch->single_img_token_num;
-
-        ggml_backend_tensor_set(embd2, ubatch->embd2, 0, n_tokens*n_embd*ggml_element_size(embd2));
+        upload_image(embd2, ubatch->embd2, 1);
     }
 
     if (img_num>2&& ubatch->embd3) {
-        const int64_t n_embd   = embd3->ne[0];
-        const int64_t n_tokens = ubatch->single_img_token_num;
-
-        ggml_backend_tensor_set(embd3, ubatch->embd3, 0, n_tokens*n_embd*ggml_element_size(embd3));
+        upload_image(embd3, ubatch->embd3, 2);
     }
 
 }
@@ -291,7 +305,16 @@ bool llm_graph_input_embd_pi0::can_reuse(const llm_graph_params & params) {
     const int64_t n_text_tokens = params.ubatch.n_tokens - params.ubatch.img_token_num;
 
     res &= (!tokens && !params.ubatch.token) || (tokens && tokens->ne[0] == n_text_tokens);
-
+    // Reusing the prefix also requires identical camera count and token shape.
+    const int     per_image      = params.ubatch.single_img_token_num;
+    const int     images         = per_image > 0 ? params.ubatch.img_token_num / per_image : 0;
+    ggml_tensor * image_inputs[] = { embd, embd2, embd3 };
+    for (int i = 0; i < 3; i++) {
+        res &= (image_inputs[i] != nullptr) == (i < images);
+        if (image_inputs[i]) {
+            res &= image_inputs[i]->ne[1] == per_image;
+        }
+    }
     return res;
 }
 
@@ -1044,6 +1067,19 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
             fill_mask((float       *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type);
         }
     }
+}
+
+bool llm_graph_input_attn_no_cache_pi0::can_reuse(const llm_graph_params & params) {
+    const char * flag = std::getenv("EAGLE_PREFIX_GRAPH_REUSE");
+    if (!flag || std::atoi(flag) == 0 || params.gtype != LLM_GRAPH_TYPE_ENCODER || params.cparams.causal_attn ||
+        params.ubatch.n_seqs_unq != 1 || self_kq_mask_swa) {
+        return false;
+    }
+    // This input's setter creates an all-zero valid-token square and masks
+    // padded queries. It depends on shape, not token values or observation.
+    const int64_t n = params.ubatch.n_tokens;
+    return self_kq_mask && self_kq_mask->type == GGML_TYPE_F32 && self_kq_mask->ne[0] == n &&
+           self_kq_mask->ne[1] == GGML_PAD(n, GGML_KQ_MASK_PAD) && self_kq_mask->ne[2] == 1 && self_kq_mask->ne[3] == 1;
 }
 
 void llm_graph_input_attn_no_cache_pi0::set_input(const llama_ubatch * ubatch) {
@@ -3045,6 +3081,7 @@ ggml_tensor * llm_graph_context::build_inp_embd_pi0(ggml_tensor * tok_embd) cons
     const int64_t n_embd = hparams.n_embd_inp();
 
     auto inp = std::make_unique<llm_graph_input_embd_pi0>();
+    inp->cross        = cross;
 
     ggml_tensor * cur = nullptr;
     int img_num = 0;
@@ -3054,6 +3091,9 @@ ggml_tensor * llm_graph_context::build_inp_embd_pi0(ggml_tensor * tok_embd) cons
     if (img_num>0) {
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, ubatch.single_img_token_num);
         ggml_set_input(inp->embd);
+        if (cross && cross->pi05_vision_embeddings) {
+            set_tensor_backend_from_buffer(inp->embd, cross->pi05_vision_embeddings);
+        }
 
         cur = inp->embd;
     }
@@ -3061,6 +3101,9 @@ ggml_tensor * llm_graph_context::build_inp_embd_pi0(ggml_tensor * tok_embd) cons
     if (img_num>1) {
         inp->embd2 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, ubatch.single_img_token_num);
         ggml_set_input(inp->embd2);
+        if (cross && cross->pi05_vision_embeddings) {
+            set_tensor_backend_from_buffer(inp->embd2, cross->pi05_vision_embeddings);
+        }
 
         cur = build_pi0_encoder_input(ctx0, cur,inp->embd2);
     }

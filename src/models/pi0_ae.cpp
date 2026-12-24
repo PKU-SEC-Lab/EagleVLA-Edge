@@ -1,10 +1,10 @@
+#include "llama-adapter.h"
 #include "models.h"
 #include "pi-model.h"
 #include "pi0-perf.h"
 
 #include <cstdlib>
 #include <cstring>
-
 
 llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -175,6 +175,30 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, w);
     };
 
+    // extend the existing prefix shared-cast switch to AE.
+    // This shares a conversion within a step, never an activation across steps.
+    const char * shared_cast_env = std::getenv("PI05_FP16_SHARED_CAST");
+    const bool   share_fp16      = is_pi05 && !keep_debug && shared_cast_env && std::atoi(shared_cast_env) != 0;
+
+    const auto enabled = [&](const char * name) {
+        const char * v = std::getenv(name);
+        return is_pi05 && !keep_debug && v && std::atoi(v) != 0;
+    };
+    const bool fuse_norm      = enabled("PI05_FUSE_NORM");
+    const bool fuse_residual  = enabled("PI05_FUSE_RESIDUAL");
+    const bool fuse_geglu     = enabled("PI05_FUSE_GEGLU");
+    const bool flat_attention = enabled("EAGLE_AE_FLAT_ATTN") && n_head_kv == 1;
+    auto       fusion_node    = [&](const char * name, ggml_type type, int64_t width, int64_t rows,
+                           std::initializer_list<ggml_tensor *> args) {
+        std::vector<ggml_tensor *> inputs(args);
+        auto                       cpu_abort = [](ggml_tensor *, int, int, void *) {
+            GGML_ABORT("PI0.5 fused kernel requires CANN");
+        };
+        auto * t = ggml_custom_4d(ctx0, type, width, rows, 1, 1, inputs.data(), inputs.size(), cpu_abort, 1, nullptr);
+        ggml_set_name(t, name);
+        return t;
+    };
+
     auto pi05_dense = [&](ggml_tensor * w, ggml_tensor * b, ggml_tensor * x) -> ggml_tensor * {
         ggml_tensor * out = build_lora_mm(w, x);
         if (b != nullptr) {
@@ -200,7 +224,8 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
 
     ggml_tensor * inp_pos_ae = build_inp_pos_ae(suffix_len - 1);
     ggml_tensor * rope_ff = is_pi05 ? build_inp_rope_freq_factors_pi0() : nullptr;
-    auto * inp_attn_ae = build_attn_inp_no_cache_ae(suffix_len, cross_kv_tensors[0]->ne[2] + suffix_len);
+    auto *        inp_attn_ae =
+        flat_attention ? nullptr : build_attn_inp_no_cache_ae(suffix_len, cross_kv_tensors[0]->ne[2] + suffix_len);
 
     int modulation_step = 0;
     auto build_pi05_modulation = [&](ggml_tensor * cond, ggml_tensor * dense_w, ggml_tensor * dense_b, int il, const char * tag) -> std::array<ggml_tensor *, 3> {
@@ -234,6 +259,23 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
 
     auto build_pi05_norm = [&](ggml_tensor * x, ggml_tensor * norm_w, ggml_tensor * dense_w, ggml_tensor * dense_b, ggml_tensor * cond, int il, const char * tag) -> std::pair<ggml_tensor *, ggml_tensor *> {
         auto mod = build_pi05_modulation(cond, dense_w, dense_b, il, tag);
+        if (fuse_norm) {
+            GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == 1024 && x->ne[1] == 10);
+            // Only the layer norms feeding known F16 QKV/FFN weights qualify.
+            // Keep final action normalization and all debug paths unchanged.
+            const bool norm_half =
+                enabled("EAGLE_NORM_F16") && il >= 0 && fuse_residual && model.layers[il].wq->type == GGML_TYPE_F16 &&
+                model.layers[il].wk->type == GGML_TYPE_F16 && model.layers[il].wv->type == GGML_TYPE_F16 &&
+                model.layers[il].ffn_up->type == GGML_TYPE_F16 && model.layers[il].ffn_gate->type == GGML_TYPE_F16;
+            auto * result = fusion_node(norm_half ? "pi05k_norm_f16" : "pi05f_norm",
+                                        norm_half ? GGML_TYPE_F16 : GGML_TYPE_F32, 1024, 10, { x, mod[0], mod[1] });
+            memcpy(reinterpret_cast<char *>(result->op_params) + 32, &hparams.f_norm_rms_eps, sizeof(float));
+            auto * gate = mod[2];
+            if (!fuse_residual && gate->ne[1] != 10) {
+                gate = ggml_repeat(ctx0, gate, result);
+            }
+            return { result, gate };
+        }
         ggml_tensor * normed = is_pi05
             ? build_norm_pi0(x, nullptr, nullptr, LLM_NORM_RMS, il)
             : build_norm_pi0(x, norm_w, nullptr, LLM_NORM_RMS, il);
@@ -244,7 +286,9 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
         if (scale->ne[1] != normed->ne[1]) {
             scale = ggml_repeat(ctx0, scale, normed);
             shift = ggml_repeat(ctx0, shift, normed);
-            gate  = ggml_repeat(ctx0, gate,  normed);
+            if (!fuse_residual) {
+                gate = ggml_repeat(ctx0, gate, normed);
+            }
         }
 
         ggml_tensor * scaled_normed = ggml_mul(ctx0, normed, scale);
@@ -253,7 +297,12 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
         return { normed, gate };
     };
 
-    auto build_pi05_gated_residual = [&](ggml_tensor * residual, ggml_tensor * branch, ggml_tensor * gate, int il, const char * tag) -> ggml_tensor * {
+    auto build_pi05_gated_residual = [&](ggml_tensor * residual, ggml_tensor * branch, ggml_tensor * gate, int il,
+                                         const char * tag) -> ggml_tensor * {
+        if (fuse_residual) {
+            GGML_ASSERT(residual->ne[0] == 1024 && residual->ne[1] == 10 && gate->ne[1] == 1);
+            return fusion_node("pi05f_residual", GGML_TYPE_F32, 1024, 10, { residual, branch, gate });
+        }
         ggml_tensor * gated = ggml_mul(ctx0, branch, gate);
         ggml_tensor * out = ggml_add(ctx0, residual, gated);
         GGML_UNUSED(tag);
@@ -272,6 +321,12 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
         return adarms_cond_raw;
     };
 
+    // One layer-owned buffer, initialized from this request's prefix once.
+    // Subsequent denoise steps update only the dynamic 10-token suffix.
+    const char * kv_buffer_env  = std::getenv("EAGLE_AE_KV_BUFFER");
+    const int    kv_buffer_mode = flat_attention && kv_buffer_env ? std::atoi(kv_buffer_env) : 0;
+    GGML_ASSERT(kv_buffer_mode >= 0 && kv_buffer_mode <= 1);
+    std::vector<ggml_tensor *> prepared_kv(n_layer / 2, nullptr);
     int ae_call_count = 0;
 
     auto run_ae_stack = [&](ggml_tensor * actions_in, ggml_tensor * adarms_cond_in) -> ggml_tensor * {
@@ -319,9 +374,34 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
             }
 
             {
-                ggml_tensor * Qcur = is_pi05 ? pi05_dense(model.layers[il].wq, nullptr, cur_local) : build_lora_mm(model.layers[il].wq, cur_local);
-                ggml_tensor * Kcur = is_pi05 ? pi05_dense(model.layers[il].wk, nullptr, cur_local) : build_lora_mm(model.layers[il].wk, cur_local);
-                ggml_tensor * Vcur = is_pi05 ? pi05_dense(model.layers[il].wv, nullptr, cur_local) : build_lora_mm(model.layers[il].wv, cur_local);
+                ggml_tensor * qkv_in = cur_local;
+                if (share_fp16 && cur_local->type == GGML_TYPE_F32 && model.layers[il].wq->type == GGML_TYPE_F16 &&
+                    model.layers[il].wk->type == GGML_TYPE_F16 && model.layers[il].wv->type == GGML_TYPE_F16) {
+                    qkv_in = ggml_cast(ctx0, cur_local, GGML_TYPE_F16);
+                    ggml_format_name(qkv_in, "pi05_ae_shared_qkv_f16_l%d_s%d", il, modulation_step);
+                }
+                ggml_tensor *Qcur, *Kcur, *Vcur;
+                auto *       wq             = model.layers[il].wq;
+                auto *       wk             = model.layers[il].wk;
+                auto *       wv             = model.layers[il].wv;
+                const char * rope_cache_env = std::getenv("GGML_CANN_AE_ROPE_CACHE");
+                const bool   attention_ready =
+                    enabled("EAGLE_ATTENTION_READY") && kv_buffer_mode == 1 && flat_attention && suffix_len == 10 &&
+                    n_embd_head == 256 && n_head == 8 && n_head_kv == 1 && n_rot == 256 &&
+                    rope_type == GGML_ROPE_TYPE_NEOX && loras->empty() && qkv_in->type == GGML_TYPE_F16 &&
+                    ggml_is_contiguous(qkv_in) && qkv_in->ne[0] == 1024 && wq->type == GGML_TYPE_F16 &&
+                    wk->type == GGML_TYPE_F16 && wv->type == GGML_TYPE_F16 && wq->ne[0] == 1024 && wk->ne[0] == 1024 &&
+                    wv->ne[0] == 1024 && wq->ne[1] == 2048 && wk->ne[1] == 256 && wv->ne[1] == 256 && rope_ff &&
+                    rope_cache_env && std::strcmp(rope_cache_env, "on") == 0;
+                if (attention_ready) {
+                    Qcur = fusion_node("pi05f_mm_f16_q", GGML_TYPE_F16, 2048, 10, { wq, qkv_in });
+                    Kcur = fusion_node("pi05f_mm_f16_k", GGML_TYPE_F16, 256, 10, { wk, qkv_in });
+                    Vcur = fusion_node("pi05f_mm_f16_v", GGML_TYPE_F16, 256, 10, { wv, qkv_in });
+                } else {
+                    Qcur = is_pi05 ? pi05_dense(wq, nullptr, qkv_in) : build_lora_mm(wq, qkv_in);
+                    Kcur = is_pi05 ? pi05_dense(wk, nullptr, qkv_in) : build_lora_mm(wk, qkv_in);
+                    Vcur = is_pi05 ? pi05_dense(wv, nullptr, qkv_in) : build_lora_mm(wv, qkv_in);
+                }
 
                 if (dbg_layer_detail) {
                     mark_debug(Qcur, "pi05_dbg_ae_l0_q_pre", il);
@@ -337,17 +417,18 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
                     mark_debug_window(Qcur, "pi05_dbg_ae_l0_q_pre_rope_d128_135", 128, 8, il);
                     mark_debug_window(Kcur, "pi05_dbg_ae_l0_k_pre_rope_d128_135", 128, 8, il);
                 }
-            
 
-
-                Qcur = ggml_rope_ext(
-                        ctx0, Qcur, inp_pos_ae, rope_ff,
-                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                        ext_factor, attn_factor, beta_fast, beta_slow);
-                Kcur = ggml_rope_ext(
-                        ctx0, Kcur, inp_pos_ae, rope_ff,
-                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                        ext_factor, attn_factor, beta_fast, beta_slow);
+                // Keep canonical RoPE metadata in this GGML context. In the
+                // fused path this descriptor is NOT an executable graph node;
+                // positions/factors remain explicit custom-node dependencies.
+                auto * rope_descriptor =
+                    ggml_rope_ext(ctx0, Qcur, inp_pos_ae, rope_ff, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                                  ext_factor, attn_factor, beta_fast, beta_slow);
+                if (!attention_ready) {
+                    Qcur = rope_descriptor;
+                    Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos_ae, rope_ff, n_rot, rope_type, n_ctx_orig, freq_base,
+                                         freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+                }
 
                 if (dbg_layer_detail) {
                     mark_debug(Qcur, "pi05_dbg_ae_l0_q_post", il);
@@ -359,14 +440,80 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
                 ggml_tensor * Kcur_old = cross_kv_tensors[2 * (il - n_layer / 2)];
                 ggml_tensor * Vcur_old = cross_kv_tensors[2 * (il - n_layer / 2) + 1];
 
-                Kcur = ggml_concat(ctx0, Kcur_old, Kcur, 2);
-                Vcur = ggml_concat(ctx0, Vcur_old, Vcur, 2);
+                ggml_tensor * packed_kv = nullptr;
+                if (kv_buffer_mode) {
+                    GGML_ASSERT(n_embd_head == 256 && suffix_len == 10 && n_head_kv == 1);
+                    const int     layer  = il - n_layer / 2;
+                    const int64_t prefix = Kcur_old->ne[2];
+                    if (!prepared_kv[layer]) {
+                        auto * kp = ggml_reshape_2d(ctx0, Kcur_old, 256, prefix);
+                        auto * vp = ggml_reshape_2d(ctx0, Vcur_old, 256, prefix);
+                        kp = ggml_pad(ctx0, kp, 0, suffix_len, 0, 0);
+                        vp          = ggml_pad(ctx0, vp, 0, suffix_len, 0, 0);
+                        auto * pair = ggml_concat(ctx0, ggml_reshape_1d(ctx0, kp, ggml_nelements(kp)),
+                                                  ggml_reshape_1d(ctx0, vp, ggml_nelements(vp)), 0);
+                        if (attention_ready) {
+                            pair = ggml_pad(ctx0, pair, 20480, 0, 0, 0);
+                        }
+                        ggml_set_name(pair, "pi05k_prefix_kv_prepare");
+                        prepared_kv[layer] = pair;
+                    }
+                    ggml_tensor * args[]    = { Kcur, Vcur };
+                    auto          cpu_abort = [](ggml_tensor *, int, int, void *) {
+                        GGML_ABORT("KV suffix update requires CANN");
+                    };
+                    if (attention_ready) {
+                        ggml_tensor * ready_args[] = { Qcur, Kcur, Vcur, inp_pos_ae, rope_ff };
+                        packed_kv =
+                            ggml_custom_inplace(ctx0, prepared_kv[layer], ready_args, 5, cpu_abort, 1, rope_descriptor);
+                        ggml_set_name(packed_kv, "pi05k_attention_ready");
+                        Qcur = ggml_view_3d(ctx0, packed_kv, 256, 8, 10, 256 * sizeof(float), 2048 * sizeof(float),
+                                            2 * (prefix + 10) * 256 * sizeof(float));
+                    } else {
+                        packed_kv = ggml_custom_inplace(ctx0, prepared_kv[layer], args, 2, cpu_abort, 1, nullptr);
+                        ggml_set_name(packed_kv, "pi05k_kv_append");
+                    }
+                    prepared_kv[layer] = packed_kv;
+                } else {
+                    Kcur = ggml_concat(ctx0, Kcur_old, Kcur, 2);
+                    Vcur = ggml_concat(ctx0, Vcur_old, Vcur, 2);
+                }
 
-                Qcur = ggml_scale(ctx0, Qcur, 1.0f / sqrtf(float(n_embd_head)));
+                if (!attention_ready) {
+                    Qcur = ggml_scale(ctx0, Qcur, 1.0f / sqrtf(float(n_embd_head)));
+                }
 
-                cur_local = build_attn(inp_attn_ae,
-                        is_pi05 ? nullptr : model.layers[il].wo, NULL, nullptr,
-                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
+                if (flat_attention) {
+                    // pi0.5 AE has one KV head and all valid action queries
+                    // attend to all prefix/action positions (zero additive mask).
+                    // Keep [token, head] rows together rather than transposing
+                    // to [head, token] and transposing back after attention.
+                    GGML_ASSERT(is_pi05 && n_head_kv == 1 && ggml_is_contiguous(Qcur));
+                    const int64_t kv_len = Kcur_old->ne[2] + suffix_len;
+                    auto *        q2     = ggml_reshape_2d(ctx0, Qcur, n_embd_head, n_head * suffix_len);
+                    ggml_tensor * k2;
+                    if (!packed_kv) {
+                        k2 = ggml_reshape_2d(ctx0, Kcur, n_embd_head, kv_len);
+                    } else {
+                        k2 = ggml_view_2d(ctx0, packed_kv, n_embd_head, kv_len, n_embd_head * sizeof(float), 0);
+                    }
+                    auto * scores = ggml_mul_mat(ctx0, k2, q2);
+                    ggml_set_name(scores, "pi05k_ae_qk");
+                    // Original mask rows 0..suffix_len-1 are all +0; padding
+                    // rows are never evaluated. Preserve scale applied above.
+                    auto * probs    = ggml_soft_max(ctx0, scores);
+                    auto * v2       = packed_kv ?
+                                          ggml_view_2d(ctx0, packed_kv, n_embd_head, kv_len, n_embd_head * sizeof(float),
+                                                       kv_len * n_embd_head * sizeof(float)) :
+                                          ggml_reshape_2d(ctx0, Vcur, n_embd_head, kv_len);
+                    auto * attended = fusion_node("pi05k_ae_pv", GGML_TYPE_F32, n_embd_head, n_head * suffix_len,
+                                                  { ggml_transpose(ctx0, v2), probs });
+                    ggml_set_name(attended, "pi05k_ae_pv");
+                    cur_local = ggml_reshape_2d(ctx0, attended, n_embd_head * n_head, suffix_len);
+                } else {
+                    cur_local = build_attn(inp_attn_ae, is_pi05 ? nullptr : model.layers[il].wo, NULL, nullptr, Qcur,
+                                           Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
+                }
                 if (is_pi05) {
                     cur_local = pi05_dense(model.layers[il].wo, nullptr, cur_local);
                 }
@@ -407,9 +554,33 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
 
             {
                 if (is_pi05) {
-                    ggml_tensor * ffn_up = pi05_dense(model.layers[il].ffn_up, nullptr, cur_local);
-                    ggml_tensor * ffn_gate_proj = pi05_dense(model.layers[il].ffn_gate, nullptr, cur_local);
-                    cur_local = ggml_geglu_split(ctx0, ffn_gate_proj, ffn_up);
+                    ggml_tensor * ffn_in = cur_local;
+                    if (share_fp16 && cur_local->type == GGML_TYPE_F32 &&
+                        model.layers[il].ffn_up->type == GGML_TYPE_F16 &&
+                        model.layers[il].ffn_gate->type == GGML_TYPE_F16) {
+                        ffn_in = ggml_cast(ctx0, cur_local, GGML_TYPE_F16);
+                        ggml_format_name(ffn_in, "pi05_ae_shared_ffn_f16_l%d_s%d", il, modulation_step);
+                    }
+                    ggml_tensor * ffn_up;
+                    ggml_tensor * ffn_gate_proj;
+                    if (fuse_geglu) {
+                        GGML_ASSERT(ffn_in->ne[0] == 1024 && ffn_in->ne[1] == 10);
+                        GGML_ASSERT(model.layers[il].ffn_up->type == GGML_TYPE_F16 &&
+                                    model.layers[il].ffn_gate->type == GGML_TYPE_F16);
+                        ffn_up        = fusion_node("pi05f_mm_f16_up", GGML_TYPE_F16, 4096, 10,
+                                                    { model.layers[il].ffn_up, ffn_in });
+                        ffn_gate_proj = fusion_node("pi05f_mm_f16_gate", GGML_TYPE_F16, 4096, 10,
+                                                    { model.layers[il].ffn_gate, ffn_in });
+                        cur_local     = fusion_node("pi05f_geglu", GGML_TYPE_F16, 4096, 10, { ffn_gate_proj, ffn_up });
+                        // Down projection still writes an FP16-rounded output before F32.
+                        // A reshape view supplies the existing precision-preservation tag.
+                        cur_local     = ggml_reshape_2d(ctx0, cur_local, 4096, 10);
+                        ggml_set_name(cur_local, "pi05_ae_shared_pi05f_geglu");
+                    } else {
+                        ffn_up        = pi05_dense(model.layers[il].ffn_up, nullptr, ffn_in);
+                        ffn_gate_proj = pi05_dense(model.layers[il].ffn_gate, nullptr, ffn_in);
+                        cur_local     = ggml_geglu_split(ctx0, ffn_gate_proj, ffn_up);
+                    }
                     ggml_build_forward_expand(gf, cur_local);
                     cur_local = pi05_dense(model.layers[il].ffn_down, nullptr, cur_local);
                 } else {
@@ -504,6 +675,9 @@ llm_build_pi0_ae::llm_build_pi0_ae(const llama_model & model, const llm_graph_pa
                 cur_actions = updated;
             }
             res->action = cur_actions;
+            if (llama_pi0_persistent_decode_enabled() && !keep_debug) {
+                ggml_set_name(res->action, "pi05_ae_trajectory");
+            }
         }
     } else {
         ggml_tensor * time_expanded = build_inp_sinusoidal_embedding(0);

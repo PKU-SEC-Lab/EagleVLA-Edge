@@ -293,7 +293,7 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
-
+MTMD_API struct ggml_tensor * mtmd_get_pi05_device_embeddings(mtmd_context * ctx);
 
 // batch encoding API
 // chunks are not owned by the batch, they will not be freed by mtmd_batch_free()

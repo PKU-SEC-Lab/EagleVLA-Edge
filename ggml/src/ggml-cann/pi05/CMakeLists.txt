@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(pi05_ascendc LANGUAGES C CXX)
+set(SOC_VERSION "Ascend950DT_9574" CACHE STRING "Ascend target")
+set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_TOOLKIT_HOME}" CACHE PATH "CANN toolkit root")
+include("${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+ascendc_library(pi05_fusions SHARED fusions.cpp kv.cpp norm.cpp attention.cpp)

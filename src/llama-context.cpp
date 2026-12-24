@@ -134,7 +134,10 @@ int32_t llama_pi0_decode_unroll_steps(bool is_pi05, int32_t inference_steps) {
 
 bool llama_pi0_persistent_decode_enabled() {
     static const bool enabled = []() {
-        const char * env = std::getenv("PI0_PERSISTENT_CUDA_GRAPH");
+        const char * env = std::getenv("PI0_PERSISTENT_DECODE");
+        if (!env) {
+            env = std::getenv("PI0_PERSISTENT_CUDA_GRAPH");
+        }
         return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
     }();
     return enabled;
@@ -1569,6 +1572,7 @@ void llama_context::pi05_prepare_modulation_cache() {
     // These projections depend only on the immutable weights and the fixed
     // diffusion time table, never on images, prompt, state or action noise.
     if (cross.pi05_modulation_gpu) return;
+    const int64_t cache_start_us = ggml_time_us();
     GGML_ASSERT(cross.pi0_time_gpu && model.time_mlp_in && model.time_mlp_out);
     const auto & hp = model.hparams;
     const int first = hp.n_layer() / 2;
@@ -1616,6 +1620,8 @@ void llama_context::pi05_prepare_modulation_cache() {
     }
     ggml_backend_buffer_ptr work(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
     GGML_ASSERT(work);
+    fprintf(stderr, "PI05_TIME_CACHE_BEGIN steps=%u slots=%d width=%d nodes=%d backend=%s\n", hp.inference_steps, slots,
+            width, ggml_graph_n_nodes(graph), ggml_backend_name(backend));
     GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(backend);
     if (sched_pi_decoder && gf_res_pi_decoder) {
@@ -1624,7 +1630,8 @@ void llama_context::pi05_prepare_modulation_cache() {
         ggml_backend_sched_reset(sched_pi_decoder.get());
     }
     cross.pi05_modulation_gpu = table;
-    LLAMA_LOG_INFO("PI0.5: cached immutable time modulation (%zu bytes)\n", ggml_nbytes(table));
+    fprintf(stderr, "PI05_TIME_CACHE_READY bytes=%zu elapsed_ms=%.3f backend=%s\n", ggml_nbytes(table),
+            (ggml_time_us() - cache_start_us) / 1000.0, ggml_backend_name(backend));
 }
 
 void llama_context::pi0_clear_cross_kv() {
@@ -1633,6 +1640,7 @@ void llama_context::pi0_clear_cross_kv() {
     pi0_enc_kv_gpu.tensors.clear();
     pi0_enc_kv_gpu.action = nullptr;
     pi0_enc_kv_gpu.time = nullptr;
+    pi0_enc_kv_gpu.time_uploaded = false;
     pi0_enc_kv_gpu.kv_tokens = 0;
 
     cross.encoded_kv_gpu.clear();
@@ -1701,6 +1709,7 @@ void llama_context::pi0_refresh_encoded_kv_gpu(const std::vector<ggml_tensor *> 
         pi0_enc_kv_gpu.tensors.clear();
         pi0_enc_kv_gpu.action = nullptr;
         pi0_enc_kv_gpu.time = nullptr;
+        pi0_enc_kv_gpu.time_uploaded = false;
 
         ggml_init_params params = {
             /*.mem_size   =*/ size_t(n_layer + 2) * ggml_tensor_overhead(),
@@ -1740,6 +1749,9 @@ void llama_context::pi0_refresh_encoded_kv_gpu(const std::vector<ggml_tensor *> 
         pi0_enc_kv_gpu.kv_tokens = kv_tokens;
     }
 
+    const char *                prefix_async_env = std::getenv("EAGLE_PREFIX_ASYNC_COPY");
+    const bool                  prefix_async     = prefix_async_env && std::atoi(prefix_async_env) != 0;
+    std::vector<ggml_backend_t> copy_backends;
     cross.encoded_kv_gpu.assign(n_layer, nullptr);
     cross.pi0_action_gpu = pi0_enc_kv_gpu.action;
     cross.pi0_time_gpu = pi0_enc_kv_gpu.time;
@@ -1747,8 +1759,27 @@ void llama_context::pi0_refresh_encoded_kv_gpu(const std::vector<ggml_tensor *> 
         if (src[i] == nullptr || pi0_enc_kv_gpu.tensors[i] == nullptr) {
             continue;
         }
-        llama_backend_tensor_copy_compat(src[i], pi0_enc_kv_gpu.tensors[i]);
-        cross.encoded_kv_gpu[i] = pi0_enc_kv_gpu.tensors[i];
+        auto * dst         = pi0_enc_kv_gpu.tensors[i];
+        bool   same_layout = src[i]->type == dst->type;
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            same_layout = same_layout && src[i]->ne[d] == dst->ne[d] && src[i]->nb[d] == dst->nb[d];
+        }
+        ggml_backend_t backend = prefix_async ? ggml_backend_sched_get_tensor_backend(sched.get(), src[i]) : nullptr;
+        if (prefix_async && same_layout && backend && src[i]->buffer && dst->buffer &&
+            ggml_backend_buffer_get_type(src[i]->buffer) == ggml_backend_buffer_get_type(dst->buffer)) {
+            // Source computation was synchronized by encode(). Queue all copies
+            // on its existing stream, then establish readiness once below.
+            ggml_backend_tensor_copy_async(backend, backend, src[i], dst);
+            if (std::find(copy_backends.begin(), copy_backends.end(), backend) == copy_backends.end()) {
+                copy_backends.push_back(backend);
+            }
+        } else {
+            llama_backend_tensor_copy_compat(src[i], dst);
+        }
+        cross.encoded_kv_gpu[i] = dst;
+    }
+    for (ggml_backend_t backend : copy_backends) {
+        ggml_backend_synchronize(backend);
     }
 
     cross.pi0_use_gpu_kv            = true;
@@ -1890,7 +1921,14 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     // [TAG_NO_CACHE_PAD]
     // TODO: add new split mode where we pad the input sequences so that ubatch.equal_seqs == true
-    const llama_ubatch ubatch = balloc->split_simple(n_tokens);
+    const char * borrow_flag   = std::getenv("EAGLE_DEVICE_PREFIX_BORROW");
+    // Device bridge uses these host pointers only as presence markers. Their
+    // source batch stays alive through this synchronous encode call. All token,
+    // position, sequence and output data remains owned by the ubatch as before.
+    const bool   borrow_prefix = borrow_flag && std::atoi(borrow_flag) != 0 && cross.pi05_vision_embeddings &&
+                               batch_inp.single_img_token_num > 0 &&
+                               batch_inp.img_token_num == 2 * batch_inp.single_img_token_num;
+    const llama_ubatch ubatch = balloc->split_simple(n_tokens, borrow_prefix);
 
     // micro-batching is not possible for non-causal encoding, so we process the batch in a single shot
     GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens");
@@ -2395,9 +2433,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    // The persistent pi0.5 AE consumes cross-prefix KV and action/time inputs.
+    // It does not consume the autoregressive memory context below. The old
+    // init_batch also exhausted balloc, so the existing AE receives an empty
+    // ubatch. Preserve that input contract explicitly in the fast path.
+    static const bool enable_ae_fast_prep = [] {
+        const char * v = std::getenv("EAGLE_AE_FAST_PREP");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const bool ae_fast_prep = enable_ae_fast_prep && model.arch == LLM_ARCH_PI0 && cross.n_token > 0 &&
+                              model.time_mlp_in && model.time_mlp_out &&
+                              !pi_model_kind_is_pi0(pi_model_kind_from_env()) && llama_pi0_persistent_decode_enabled();
     llama_memory_context_ptr mctx;
 
-    while (true) {
+    while (!ae_fast_prep) {
         mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
         if (!mctx) {
             return -2;
@@ -2450,7 +2499,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     if (model.arch == LLM_ARCH_PI0 && cross.n_token > 0) {
-        const llama_ubatch ubatch = balloc->split_simple(n_tokens_all);
+        const llama_ubatch ubatch = ae_fast_prep ? llama_ubatch{} : balloc->split_simple(n_tokens_all);
 
         int32_t n_outputs_new = 0;
         if (n_outputs_all == n_tokens_all) {
@@ -2500,6 +2549,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 cross.ae_time_cond.size() == (size_t) hparams.inference_steps * embd_ae;
 
             if (!cache_valid) {
+                pi0_enc_kv_gpu.time_uploaded = false;
                 cross.ae_time_embeddings.resize((size_t) hparams.inference_steps * total_time_elements);
                 cross.ae_time_cond.resize((size_t) hparams.inference_steps * embd_ae);
 
@@ -2537,7 +2587,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
             // The complete table is immutable for the lifetime of the model.
             // Upload it once so every unrolled step is a direct device view and
             // the scheduler can keep all ten steps in one CUDA graph split.
-            ggml_backend_tensor_set(cross.pi0_time_gpu, cross.ae_time_embeddings.data(), 0, time_nbytes);
+            static const bool upload_once = [] {
+                const char * v = std::getenv("EAGLE_TIME_UPLOAD_ONCE");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            if (!upload_once || !pi0_enc_kv_gpu.time_uploaded) {
+                ggml_backend_tensor_set(cross.pi0_time_gpu, cross.ae_time_embeddings.data(), 0, time_nbytes);
+                pi0_enc_kv_gpu.time_uploaded = true;
+            }
             pi05_prepare_modulation_cache();
         }
 
@@ -4640,6 +4697,10 @@ int32_t llama_get_pi0_action_dim(llama_context * ctx) {
 
 int32_t llama_get_pi0_action_steps(llama_context * ctx) {
     return ctx->get_pi0_action_steps();
+}
+
+void llama_set_pi05_vision_embeddings(llama_context * ctx, ggml_tensor * tensor) {
+    ctx->set_pi05_vision_embeddings(tensor);
 }
 
 void llama_set_pi0_state(llama_context * ctx, const float * state_array, size_t size) {

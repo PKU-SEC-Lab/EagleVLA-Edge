@@ -150,6 +150,12 @@ static void clip_image_convert_f32_to_u8(const clip_image_f32& src, clip_image_u
 
 
 struct clip_ctx {
+    ggml_tensor *        last_device_embeddings = nullptr;  // valid until next vision graph reset
+    std::vector<float>   eagle_pixel_staging;               // per-context storage; overwritten in full every request
+    ggml_context_ptr     eagle_vision_graph_ctx;
+    ggml_cgraph *        eagle_vision_graph = nullptr;
+    int                  eagle_vision_nx = 0, eagle_vision_ny = 0, eagle_vision_batch = 0;
+    clip_flash_attn_type eagle_vision_fa = CLIP_FLASH_ATTN_TYPE_AUTO;
     clip_model model;
 
     gguf_context_ptr ctx_gguf;
@@ -3580,6 +3586,7 @@ bool clip_image_encode(struct clip_ctx * ctx, int n_threads, const clip_image_f3
 }
 
 bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd) {
+    ctx->last_device_embeddings              = nullptr;
     const clip_image_f32_batch & imgs = *imgs_c_ptr;
     int n_batch_cur = imgs.entries.size();
 
@@ -3594,10 +3601,39 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
         clip_model_loader::warmup(*ctx, *imgs_c_ptr);
     }
 
-    // build the inference graph
-    ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_get_graph_builder(ctx, imgs)->build();
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    const char * reuse_flag = std::getenv("EAGLE_VISION_GRAPH_REUSE");
+    bool         reusable   = reuse_flag && std::atoi(reuse_flag) != 0 && !imgs.is_audio &&
+                    ctx->proj_type() == PROJECTOR_TYPE_PI0 && !ctx->debug_output_embeddings && n_batch_cur == 2;
+    for (const auto & img : imgs.entries) {
+        reusable &= img.nx() == imgs.entries[0].nx() && img.ny() == imgs.entries[0].ny();
+    }
+    const bool hit = reusable && ctx->eagle_vision_graph && ctx->eagle_vision_nx == imgs.entries[0].nx() &&
+                     ctx->eagle_vision_ny == imgs.entries[0].ny() && ctx->eagle_vision_batch == n_batch_cur &&
+                     ctx->eagle_vision_fa == ctx->flash_attn_type;
+    ggml_cgraph * gf = nullptr;
+    if (hit) {
+        gf = ctx->eagle_vision_graph;
+
+    } else {
+        ggml_backend_sched_reset(ctx->sched.get());
+        ctx->eagle_vision_graph = nullptr;
+        ctx->eagle_vision_graph_ctx.reset();
+        auto builder = clip_get_graph_builder(ctx, imgs);
+        gf           = builder->build();
+
+        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+            return false;
+        }
+
+        if (reusable) {
+            ctx->eagle_vision_graph_ctx = std::move(builder->ctx0_ptr);
+            ctx->eagle_vision_graph     = gf;
+            ctx->eagle_vision_nx        = imgs.entries[0].nx();
+            ctx->eagle_vision_ny        = imgs.entries[0].ny();
+            ctx->eagle_vision_batch     = n_batch_cur;
+            ctx->eagle_vision_fa        = ctx->flash_attn_type;
+        }
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -3644,7 +3680,11 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
         for (const auto & img : imgs.entries) {
             nelem += img.nx() * img.ny() * 3;
         }
-        std::vector<float> inp_raw(nelem);
+        const char *       staging_flag = std::getenv("EAGLE_PIXEL_STAGING_REUSE");
+        std::vector<float> temporary_pixels;
+        const bool         reuse_pixels = staging_flag && std::atoi(staging_flag) != 0 && n_batch_cur == 2;
+        auto &             inp_raw      = reuse_pixels ? ctx->eagle_pixel_staging : temporary_pixels;
+        inp_raw.resize(nelem);
 
         // layout of data (note: the channel dim is unrolled to better visualize the layout):
         //
@@ -4546,6 +4586,17 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
     LOG_DBG("%s: output embedding shape [%d, %d, %d]\n", __func__,
         (int)embeddings->ne[0], (int)embeddings->ne[1], (int)embeddings->ne[2]);
 
+    const char * bridge_env    = std::getenv("EAGLE_VISION_DEVICE_BRIDGE");
+    const bool   device_bridge = bridge_env && std::atoi(bridge_env) != 0 && !imgs.is_audio && n_batch_cur == 2 &&
+                               !ctx->debug_output_embeddings && !std::getenv("PI05_DEBUG_PREFIX") &&
+                               !std::getenv("PI05_DEBUG_DIR") && embeddings->type == GGML_TYPE_F32 &&
+                               ggml_is_contiguous(embeddings) && embeddings->buffer &&
+                               !ggml_backend_buffer_is_host(embeddings->buffer);
+    // compute() above synchronizes the producer. The consumer copies from this
+    // tensor before the next clip graph reset; no persistent stale observation.
+    if (device_bridge) {
+        ctx->last_device_embeddings = embeddings;
+    }
     // copy output to user buffer if provided
     // if output is empty, skip the copy
     if (!out_batch_embd.empty()) {
@@ -4553,7 +4604,9 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
             LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
             GGML_ABORT("Output buffer size mismatch");
         }
-        ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
+        if (!device_bridge) {
+            ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
+        }
     } else {
         LOG_WRN("%s: output buffer is empty, skipping copy\n", __func__);
     }
@@ -4600,6 +4653,10 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
     }
 
     return true;
+}
+
+ggml_tensor * clip_get_last_device_embeddings(clip_ctx * ctx) {
+    return ctx->last_device_embeddings;
 }
 
 int clip_n_mmproj_embd(const struct clip_ctx * ctx) {

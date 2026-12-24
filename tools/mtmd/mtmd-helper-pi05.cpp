@@ -1373,6 +1373,17 @@ static int32_t mtmd_helper_eval_chunks_pi0_pi05(mtmd_context * ctx,
     }
 
     auto start_time = std::chrono::high_resolution_clock::now();
+    // Only the successful two-camera batched path may have skipped D2H.
+    ggml_tensor * device_images = (use_pi05_adapter && batched_image_indices.size() == 2 && !batched_embds.empty()) ?
+                                      mtmd_get_pi05_device_embeddings(ctx) :
+                                      nullptr;
+    llama_set_pi05_vision_embeddings(lctx, device_images);
+
+    struct vision_borrow_guard {
+        llama_context * ctx;
+
+        ~vision_borrow_guard() { llama_set_pi05_vision_embeddings(ctx, nullptr); }
+    } vision_guard{ lctx };
     auto t_encode_start = std::chrono::high_resolution_clock::now();
     if (llama_encode(lctx, combined_batch)) {
         LOG_ERR("%s : failed to eval\n", __func__);
@@ -1380,6 +1391,7 @@ static int32_t mtmd_helper_eval_chunks_pi0_pi05(mtmd_context * ctx,
     }
     
     auto t_encode_end = std::chrono::high_resolution_clock::now();
+    llama_set_pi05_vision_embeddings(lctx, nullptr);
     double encode_ms = std::chrono::duration<double, std::milli>(t_encode_end - t_encode_start).count();
 
     auto t_decode_start = std::chrono::high_resolution_clock::now();

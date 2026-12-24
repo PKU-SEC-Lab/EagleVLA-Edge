@@ -76,6 +76,12 @@ ggml_tensor * clip_graph_siglip::build_vit_pi0_legacy(ggml_tensor * inp) {
 ggml_tensor * clip_graph_siglip::build_vit_pi05_legacy(ggml_tensor * inp) {
     ggml_tensor * inpL = inp;
     const char * shared_cast = std::getenv("PI05_FP16_SHARED_CAST");
+    // CANN's baseline vision broadcast matmul uses F32 inputs/output.
+    // Allow the caller to preserve that path independently;
+    // absent this override, retain upstream behavior on all backends.
+    if (const char * vision_override = std::getenv("PI05_FP16_SHARED_CAST_VISION")) {
+        shared_cast = vision_override;
+    }
     const bool share_fp16 = shared_cast && std::atoi(shared_cast) != 0;
 
     for (int il = 0; il < n_layer; ++il) {
@@ -317,6 +323,10 @@ ggml_cgraph * clip_graph_siglip::build() {
         GGML_ABORT("SigLIP: Unsupported projector type");
     }
 
+    // Explicit role marker for the PI model only.
+    if (proj_type == PROJECTOR_TYPE_PI0) {
+        ggml_set_name(cur, "pi05_vision_stage");
+    }
     // build the graph
     ggml_build_forward_expand(gf, cur);
 

@@ -107,7 +107,7 @@ public:
     void split_reset();
 
     // simple split, unknown number of sequence sets of unequal lengths
-    llama_ubatch split_simple(uint32_t n_ubatch);
+    llama_ubatch split_simple(uint32_t n_ubatch, bool borrow_embeddings = false);
 
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
@@ -126,7 +126,10 @@ private:
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
-    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+    llama_ubatch ubatch_add(const std::vector<int32_t> & idxs,
+                            uint32_t                     n_seqs,
+                            bool                         equal_seqs,
+                            bool                         borrow_embeddings = false);
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);

@@ -1546,6 +1546,10 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
     }
 }
 
+ggml_tensor * mtmd_get_pi05_device_embeddings(mtmd_context * ctx) {
+    return ctx->ctx_v ? clip_get_last_device_embeddings(ctx->ctx_v) : nullptr;
+}
+
 float * mtmd_get_output_embd(mtmd_context * ctx) {
     return ctx->out_embd.data();
 }

@@ -313,6 +313,9 @@ llm_build_pi0::llm_build_pi0(const llama_model & model, const llm_graph_params &
                     model.layers[il].wk->type == model.layers[il].wq->type &&
                     model.layers[il].wv->type == model.layers[il].wq->type) {
                 qkv_in = ggml_cast(ctx0, cur, model.layers[il].wq->type);
+                if (qkv_in->type == GGML_TYPE_F16) {
+                    ggml_format_name(qkv_in, "pi05_prefix_shared_qkv_f16_l%d", il);
+                }
             }
             ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, qkv_in);
             ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, qkv_in);
@@ -386,6 +389,9 @@ llm_build_pi0::llm_build_pi0(const llama_model & model, const llm_graph_params &
                          (share_fp16 && model.layers[il].ffn_up->type == GGML_TYPE_F16)) &&
                         model.layers[il].ffn_gate->type == model.layers[il].ffn_up->type) {
                     ffn_in = ggml_cast(ctx0, cur, model.layers[il].ffn_up->type);
+                    if (ffn_in->type == GGML_TYPE_F16) {
+                        ggml_format_name(ffn_in, "pi05_prefix_shared_ffn_f16_l%d", il);
+                    }
                 }
                 cur = build_ffn(ffn_in,
                         model.layers[il].ffn_up,   NULL, NULL,
@@ -409,6 +415,10 @@ llm_build_pi0::llm_build_pi0(const llama_model & model, const llm_graph_params &
         }
     }
 
+    // Explicit role marker, no new arithmetic or graph node.
+    if (!keep_debug) {
+        ggml_set_name(inpL, "pi05_vlm_prefix");
+    }
     for (auto* op : kv_copy_ops) {
         ggml_build_forward_expand(gf, op);
     }

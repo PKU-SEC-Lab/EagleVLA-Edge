@@ -471,7 +471,7 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch, bool borrow_embeddings) {
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -502,7 +502,18 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         }
     }
 
-    return ubatch_add(idxs, idxs.size(), false);
+    // Borrowing is only valid for the entire original batch in original order.
+    if (borrow_embeddings) {
+        if (idxs.size() != size_t(batch.n_tokens)) {
+            borrow_embeddings = false;
+        }
+        for (size_t i = 0; borrow_embeddings && i < idxs.size(); i++) {
+            if (idxs[i] != int32_t(i)) {
+                borrow_embeddings = false;
+            }
+        }
+    }
+    return ubatch_add(idxs, idxs.size(), false, borrow_embeddings);
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
@@ -744,7 +755,10 @@ void llama_batch_allocr::clear() {
     std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
-llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {
+llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs,
+                                            uint32_t                     n_seqs,
+                                            bool                         equal_seqs,
+                                            bool                         borrow_embeddings) {
     const uint32_t n_tokens = idxs.size();
     const uint32_t single_img_token_num = batch.single_img_token_num ? batch.single_img_token_num : n_tokens;
 
@@ -752,9 +766,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
-    const int64_t n_embd_all  = batch.embd  ? (int64_t) single_img_token_num*n_embd : 0;
-    const int64_t n_embd_all2 = batch.embd2 ? (int64_t) single_img_token_num*n_embd : 0;
-    const int64_t n_embd_all3 = batch.embd3 ? (int64_t) single_img_token_num*n_embd : 0;
+    const int64_t n_embd_all  = !borrow_embeddings && batch.embd ? (int64_t) single_img_token_num * n_embd : 0;
+    const int64_t n_embd_all2 = !borrow_embeddings && batch.embd2 ? (int64_t) single_img_token_num * n_embd : 0;
+    const int64_t n_embd_all3 = !borrow_embeddings && batch.embd3 ? (int64_t) single_img_token_num * n_embd : 0;
     const int64_t n_pos_all   =               (int64_t) n_tokens*n_pos_per_embd;
 
     udata->token     .resize(n_tokens);
@@ -772,7 +786,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
     seq_set_t seq_set_unq;
 
-    for (size_t i = 0; i < single_img_token_num && i < idxs.size(); ++i) {
+    for (size_t i = 0; !borrow_embeddings && i < single_img_token_num && i < idxs.size(); ++i) {
         if (batch.embd) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
@@ -826,27 +840,27 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
     }
 
-    llama_ubatch res {
-        /*.b_equal_seqs =*/ equal_seqs,
-        /*.n_tokens     =*/ n_tokens,
-        /*.n_seq_tokens =*/ n_tokens/n_seqs,
-        /*.n_seqs       =*/ n_seqs,
-        /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
-        /*.n_pos        =*/ n_pos_per_embd,
+    llama_ubatch res{
+        /*.b_equal_seqs =*/equal_seqs,
+        /*.n_tokens     =*/n_tokens,
+        /*.n_seq_tokens =*/n_tokens / n_seqs,
+        /*.n_seqs       =*/n_seqs,
+        /*.n_seqs_unq   =*/(uint32_t) udata->seq_id_unq.size(),
+        /*.n_pos        =*/n_pos_per_embd,
 
-        /*.token        =*/ batch.token ? udata->token.data() : nullptr,
-        /*.embd         =*/ batch.embd ? udata->embd.data() : nullptr,
-        /*.pos          =*/ udata->pos.data(),
-        /*.n_seq_id     =*/ udata->n_seq_id.data(),
-        /*.seq_id       =*/ udata->seq_id.data(),
-        /*.seq_id_unq   =*/ udata->seq_id_unq.data(),
-        /*.seq_idx      =*/ udata->seq_idx.data(),
-        /*.output       =*/ udata->output.data(),
-        /*.data         =*/ std::move(udata),
+        /*.token        =*/batch.token ? udata->token.data() : nullptr,
+        /*.embd         =*/batch.embd ? (borrow_embeddings ? batch.embd : udata->embd.data()) : nullptr,
+        /*.pos          =*/udata->pos.data(),
+        /*.n_seq_id     =*/udata->n_seq_id.data(),
+        /*.seq_id       =*/udata->seq_id.data(),
+        /*.seq_id_unq   =*/udata->seq_id_unq.data(),
+        /*.seq_idx      =*/udata->seq_idx.data(),
+        /*.output       =*/udata->output.data(),
+        /*.data         =*/std::move(udata),
     };
 
-    res.embd2 = batch.embd2 ? res.data->embd2.data() : nullptr;
-    res.embd3 = batch.embd3 ? res.data->embd3.data() : nullptr;
+    res.embd2                = batch.embd2 ? (borrow_embeddings ? batch.embd2 : res.data->embd2.data()) : nullptr;
+    res.embd3                = batch.embd3 ? (borrow_embeddings ? batch.embd3 : res.data->embd3.data()) : nullptr;
     res.img_token_num = batch.img_token_num;
     res.single_img_token_num = batch.single_img_token_num;
 

@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 /*
  * Copyright (c) 2023-2026 The ggml authors
  *
@@ -1770,8 +1771,76 @@ ggml_backend_buffer_type_t ggml_backend_cann_host_buffer_type() {
  * stored.
  * @return true if the computation was successful; false otherwise.
  */
+#ifdef GGML_CANN_PI05_KERNELS
+extern "C" void eagle_launch_norm(void *, void *, void *, void *, float, void *);
+extern "C" void eagle_launch_norm_f16(void *, void *, void *, void *, float, void *);
+extern "C" void eagle_launch_residual(void *, void *, void *, void *, void *);
+extern "C" void eagle_launch_geglu(void *, void *, void *, void *);
+extern "C" void eagle_launch_kv_append(void *, void *, void *, uint32_t, void *);
+extern "C" void
+eagle_launch_attention_ready(void *, void *, void *, void *, void *, void *, uint32_t, uint32_t, void *);
+#endif
 static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
+#ifdef GGML_CANN_PI05_KERNELS
+        case GGML_OP_CUSTOM:
+            if (strcmp(dst->name, "pi05k_attention_ready") == 0) {
+                GGML_ASSERT(ctx.ae_rope_active && ctx.ae_rope_ready && ctx.ae_rope_cache->is_neox);
+                GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+                for (int j = 1; j <= 3; j++) {
+                    GGML_ASSERT(dst->src[j]->type == GGML_TYPE_F16 && ggml_is_contiguous(dst->src[j]));
+                }
+                GGML_ASSERT(ggml_nelements(dst->src[1]) == 20480 && ggml_nelements(dst->src[2]) == 2560 &&
+                            ggml_nelements(dst->src[3]) == 2560);
+                const int64_t total = (ggml_nelements(dst) - 20480) / 512;
+                GGML_ASSERT(total > 10 && ggml_nelements(dst) == total * 512 + 20480);
+                eagle_launch_attention_ready(dst->src[1]->data, dst->src[2]->data, dst->src[3]->data,
+                                             ctx.ae_rope_cache->cos_cache, ctx.ae_rope_cache->sin_cache, dst->data,
+                                             total - 10, total, ctx.stream());
+                return true;
+            }
+            if (strcmp(dst->name, "pi05k_kv_append") == 0) {
+                GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+                GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(dst->src[1]) &&
+                            ggml_nelements(dst->src[1]) == 2560);
+                GGML_ASSERT(dst->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(dst->src[2]) &&
+                            ggml_nelements(dst->src[2]) == 2560);
+                uint32_t total = ggml_nelements(dst) / (2 * 256);
+                GGML_ASSERT(total > 10 && ggml_nelements(dst) == int64_t(total) * 512);
+                eagle_launch_kv_append(dst->src[1]->data, dst->src[2]->data, dst->data, total, ctx.stream());
+                return true;
+            }
+            if (strncmp(dst->name, "pi05f_mm_f16_", 13) == 0 || strcmp(dst->name, "pi05k_ae_pv") == 0 ||
+                strcmp(dst->name, "pi05k_ae_qk") == 0) {
+                ggml_cann_mul_mat(ctx, dst);
+                return true;
+            }
+            if (strcmp(dst->name, "pi05k_norm_f16") == 0) {
+                GGML_ASSERT(dst->type == GGML_TYPE_F16 && dst->src[0]->type == GGML_TYPE_F32);
+                float eps;
+                memcpy(&eps, reinterpret_cast<const char *>(dst->op_params) + 32, sizeof(float));
+                eagle_launch_norm_f16(dst->src[0]->data, dst->src[1]->data, dst->src[2]->data, dst->data, eps,
+                                      ctx.stream());
+                return true;
+            }
+            if (strcmp(dst->name, "pi05f_norm") == 0) {
+                float eps;
+                memcpy(&eps, reinterpret_cast<const char *>(dst->op_params) + 32, sizeof(float));
+                eagle_launch_norm(dst->src[0]->data, dst->src[1]->data, dst->src[2]->data, dst->data, eps,
+                                  ctx.stream());
+                return true;
+            }
+            if (strcmp(dst->name, "pi05f_residual") == 0) {
+                eagle_launch_residual(dst->src[0]->data, dst->src[1]->data, dst->src[2]->data, dst->data, ctx.stream());
+                return true;
+            }
+            if (strcmp(dst->name, "pi05f_geglu") == 0) {
+                eagle_launch_geglu(dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+                return true;
+            }
+            return false;
+#endif
+
         case GGML_OP_REPEAT:
             ggml_cann_repeat(ctx, dst);
             break;
@@ -2323,6 +2392,196 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
  * @return enum ggml_status Returns GGML_STATUS_SUCCESS if computation
  *         completes successfully, otherwise an appropriate error status.
  */
+
+// Validity uses actual input bytes, not only shapes or tensor addresses.
+// This costs two small input readbacks per AE; measure their cost in wall time.
+static void prepare_ae_rope_cache(ggml_backend_cann_context * ctx, ggml_cgraph * graph) {
+    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_AE_ROPE_CACHE").value_or("off"));
+    static const bool trace   = parse_bool(get_env_as_lowercase("GGML_CANN_ROPE_TRACE").value_or("off"));
+    ctx->ae_rope_active       = false;
+    if (!enabled) {
+        return;
+    }
+    bool              trajectory = false;
+    ggml_tensor       first_storage{};
+    ggml_tensor *     first        = nullptr;
+    bool              compatible   = true;
+    int               nodes        = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        auto * n = graph->nodes[i];
+        if (strcmp(n->name, "pi05_ae_trajectory") == 0) {
+            trajectory = true;
+        }
+        ggml_tensor descriptor{};
+        if (n->op == GGML_OP_CUSTOM && std::strcmp(n->name, "pi05k_attention_ready") == 0) {
+            ggml_custom_op_params params;
+            memcpy(&params, n->op_params, sizeof(params));
+            GGML_ASSERT(params.userdata);
+            descriptor = *static_cast<ggml_tensor *>(params.userdata);
+            GGML_ASSERT(descriptor.op == GGML_OP_ROPE);
+            // Resolve scheduler-rewritten input addresses, not stale originals.
+            descriptor.src[0] = n->src[1];
+            descriptor.src[1] = n->src[4];
+            descriptor.src[2] = n->src[5];
+            n                 = &descriptor;
+        }
+        if (n->op != GGML_OP_ROPE) {
+            continue;
+        }
+        ++nodes;
+        if (!first) {
+            first_storage = *n;
+            first         = &first_storage;
+        }
+        if (!n->src[1] || !n->src[2] || n->src[1]->type != GGML_TYPE_I32 || n->src[2]->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(n->src[1]) || !ggml_is_contiguous(n->src[2])) {
+            compatible = false;
+            continue;
+        }
+        // Only ordinary full-head AE RoPE; unsupported modes retain baseline.
+        int mode = ((int32_t *) n->op_params)[2];
+        if ((mode != 0 && mode != GGML_ROPE_TYPE_NEOX) || ((int32_t *) n->op_params)[1] != n->src[0]->ne[0] ||
+            n->src[0]->ne[2] != ggml_nelements(n->src[1])) {
+            compatible = false;
+        }
+        if (n->src[1] != first->src[1] || n->src[2] != first->src[2] ||
+            memcmp(n->op_params, first->op_params, GGML_MAX_OP_PARAMS) || n->ne[0] != first->ne[0] ||
+            n->ne[2] != first->ne[2]) {
+            compatible = false;
+        }
+    }
+    if (!trajectory) {
+        return;  // VLM must not invalidate or overwrite AE coefficients.
+    }
+    bool active = first && compatible;
+#ifdef USE_ACL_GRAPH
+    if (active != ctx->ae_rope_previous) {
+        ACL_CHECK(aclrtSynchronizeStream(ctx->stream()));
+        ctx->graph_lru_cache.clear();
+    }
+#endif
+    ctx->ae_rope_previous = active;
+    if (!active) {
+        if (trace) {
+            fprintf(stderr, "AE_ROPE_CACHE fallback nodes=%d\n", nodes);
+        }
+        return;
+    }
+    std::vector<uint8_t> config;
+    auto                 append = [](std::vector<uint8_t> & v, const void * p, size_t n) {
+        const auto b = (const uint8_t *) p;
+        v.insert(v.end(), b, b + n);
+    };
+    append(config, first->op_params, GGML_MAX_OP_PARAMS);
+    append(config, &first->ne[0], sizeof(int64_t));
+    append(config, &first->ne[2], sizeof(int64_t));
+    size_t np = ggml_nbytes(first->src[1]), nf = ggml_nbytes(first->src[2]);
+    append(config, &np, sizeof(np));
+    append(config, &nf, sizeof(nf));
+    std::vector<uint8_t> values(np + nf);
+    // The scheduler has already set inputs before entering graph_compute.
+    ACL_CHECK(aclrtSynchronizeStream(ctx->stream()));
+    ggml_backend_tensor_get(first->src[1], values.data(), 0, np);
+    ggml_backend_tensor_get(first->src[2], values.data() + np, 0, nf);
+    bool structure_changed = config != ctx->ae_rope_config;
+    if (!ctx->ae_rope_cache || structure_changed) {
+#ifdef USE_ACL_GRAPH
+        ctx->graph_lru_cache.clear();  // hidden coefficient addresses may change
+#endif
+        ctx->ae_rope_cache.reset(new ggml_cann_rope_cache());
+        ctx->ae_rope_ready = false;
+    }
+    ctx->ae_rope_active = true;
+    if (!ctx->ae_rope_ready || values != ctx->ae_rope_values) {
+        ctx->ae_rope_ready = false;
+        // Explicit refresh, outside capture, including non-null frequency factors.
+        ggml_cann_rope_cache_preload(*ctx, first);
+        ACL_CHECK(aclrtSynchronizeStream(ctx->stream()));
+        ctx->ae_rope_ready  = true;
+        ctx->ae_rope_config = std::move(config);
+        ctx->ae_rope_values = std::move(values);
+        ++ctx->ae_rope_updates;
+        if (trace) {
+            fprintf(stderr, "AE_ROPE_CACHE update=%llu hits=%llu nodes=%d pos_bytes=%zu freq_bytes=%zu\n",
+                    (unsigned long long) ctx->ae_rope_updates, (unsigned long long) ctx->ae_rope_hits, nodes, np, nf);
+        }
+    } else {
+        ++ctx->ae_rope_hits;
+        if (trace) {
+            fprintf(stderr, "AE_ROPE_CACHE hit=%llu updates=%llu nodes=%d\n", (unsigned long long) ctx->ae_rope_hits,
+                    (unsigned long long) ctx->ae_rope_updates, nodes);
+        }
+    }
+}
+
+static ggml_tensor * eagle_prefix_rope_first(ggml_cgraph * graph) {
+    ggml_tensor * first = nullptr;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        auto * n = graph->nodes[i];
+        if (n->op != GGML_OP_ROPE) {
+            continue;
+        }
+        if (!n->src[1] || n->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(n->src[1]) ||
+            (n->src[2] && (n->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(n->src[2])))) {
+            return nullptr;
+        }
+        int mode = ((int32_t *) n->op_params)[2];
+        if ((mode != 0 && mode != GGML_ROPE_TYPE_NEOX) || ((int32_t *) n->op_params)[1] != n->ne[0] ||
+            n->ne[2] != ggml_nelements(n->src[1])) {
+            return nullptr;
+        }
+        if (!first) {
+            first = n;
+        } else if (n->src[1] != first->src[1] || n->src[2] != first->src[2] ||
+                   memcmp(n->op_params, first->op_params, GGML_MAX_OP_PARAMS) || n->ne[0] != first->ne[0] ||
+                   n->ne[2] != first->ne[2]) {
+            return nullptr;
+        }
+    }
+    return first;
+}
+
+static void eagle_prepare_prefix_rope(ggml_backend_cann_context &                ctx,
+                                      ggml_tensor *                              first,
+                                      std::shared_ptr<eagle_prefix_rope_state> & state,
+                                      bool                                       replay) {
+    if (!state) {
+        state = std::make_shared<eagle_prefix_rope_state>();
+    }
+    std::vector<uint8_t> config;
+    auto                 append = [](std::vector<uint8_t> & v, const void * p, size_t n) {
+        auto b = (const uint8_t *) p;
+        v.insert(v.end(), b, b + n);
+    };
+    append(config, first->op_params, GGML_MAX_OP_PARAMS);
+    append(config, &first->ne[0], sizeof(int64_t));
+    append(config, &first->ne[2], sizeof(int64_t));
+    size_t np = ggml_nbytes(first->src[1]), nf = first->src[2] ? ggml_nbytes(first->src[2]) : 0;
+    append(config, &np, sizeof(np));
+    append(config, &nf, sizeof(nf));
+    if (state->ready && config != state->config) {
+        // A captured graph cannot outlive or silently replace its hidden buffers.
+        GGML_ASSERT(!replay);
+        state = std::make_shared<eagle_prefix_rope_state>();
+    }
+    ctx.prefix_rope_active = state;
+    ctx.prefix_rope_ready  = false;
+    std::vector<uint8_t> values(np + nf);
+    ACL_CHECK(aclrtSynchronizeStream(ctx.stream()));
+    ggml_backend_tensor_get(first->src[1], values.data(), 0, np);
+    if (nf) {
+        ggml_backend_tensor_get(first->src[2], values.data() + np, 0, nf);
+    }
+    if (!state->ready || values != state->values) {
+        ggml_cann_rope_cache_preload(ctx, first);
+        ACL_CHECK(aclrtSynchronizeStream(ctx.stream()));
+        state->config = std::move(config);
+        state->values = std::move(values);
+        state->ready  = true;
+    }
+    ctx.prefix_rope_ready = true;
+}
+
 static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
     ggml_cann_set_device(cann_ctx->device);
@@ -2330,10 +2589,45 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
 
     // calculate rope cache for fist layer in current device.
     cann_ctx->rope_cache.cached = false;
+    cann_ctx->prefix_rope_active.reset();
+    cann_ctx->prefix_rope_ready = false;
+
+    // The process-local private installation is selected before any capture.
+    static const bool static_selected = [] {
+        const char * path = std::getenv("EAGLE_STATIC_KERNEL_PATH");
+        if (path && path[0]) {
+            using select_fn = int32_t (*)(const char *);
+            auto fn         = reinterpret_cast<select_fn>(dlsym(RTLD_DEFAULT, "aclnnReselectStaticKernelWithPath"));
+            GGML_ASSERT(fn);
+            ACL_CHECK(fn(path));
+            std::fprintf(stderr, "EAGLE_STATIC_KERNEL selected path=%s\n", path);
+        }
+        return true;
+    }();
+    (void) static_selected;
+    prepare_ae_rope_cache(cann_ctx, cgraph);
 
     bool graph_capture_required = false;
 #ifdef USE_ACL_GRAPH
     bool use_cann_graph = true;
+    static const bool ae_only          = parse_bool(get_env_as_lowercase("GGML_CANN_AE_GRAPH_ONLY").value_or("off"));
+    static const bool prefix_cache     = parse_bool(get_env_as_lowercase("EAGLE_PREFIX_ROPE_CACHE").value_or("off"));
+    static const bool prefix_graph     = parse_bool(get_env_as_lowercase("EAGLE_PREFIX_ACL").value_or("off"));
+    static const bool vision_graph     = parse_bool(get_env_as_lowercase("EAGLE_VISION_ACL").value_or("off"));
+    bool              is_ae_trajectory = false, is_prefix = false, is_vision = false;
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        if (strcmp(cgraph->nodes[j]->name, "pi05_ae_trajectory") == 0) {
+            is_ae_trajectory = true;
+        }
+        if (strcmp(cgraph->nodes[j]->name, "pi05_vlm_prefix") == 0) {
+            is_prefix = true;
+        }
+        if (strcmp(cgraph->nodes[j]->name, "pi05_vision_stage") == 0) {
+            is_vision = true;
+        }
+    }
+    auto *     prefix_first = is_prefix && prefix_cache ? eagle_prefix_rope_first(cgraph) : nullptr;
+    const bool extra_scope  = (is_prefix && prefix_graph && prefix_first) || (is_vision && vision_graph);
 
     static bool prefill_use_graph = parse_bool(get_env_as_lowercase("GGML_CANN_PREFILL_USE_GRAPH").value_or(""));
     if (!prefill_use_graph) {
@@ -2350,6 +2644,9 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
         }
     }
 
+    if (ae_only && !is_ae_trajectory && !extra_scope) {
+        use_cann_graph = false;
+    }
     if (!cann_ctx->acl_graph_mode) {
         use_cann_graph = false;
     }
@@ -2358,17 +2655,27 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
         // If no matching graph is found, the graph needs to be recaptured.
         graph_capture_required = !cann_ctx->graph_lru_cache.find_and_move_to_front(cgraph);
 
+        if (parse_bool(get_env_as_lowercase("GGML_CANN_GRAPH_TRACE").value_or("off"))) {
+            fprintf(stderr, "%s_ACL_GRAPH nodes=%d mode=%s\n",
+                    is_ae_trajectory ? "AE" : (is_prefix ? "VLM" : (is_vision ? "VIT" : "OTHER")), cgraph->n_nodes,
+                    graph_capture_required ? "capture" : "replay");
+        }
         if (graph_capture_required) {
             // If no matching graph is found, add a new ACL graph.
             ggml_cann_graph * new_graph = ggml_cann_graph::create_from_cgraph(cgraph);
             cann_ctx->graph_lru_cache.push(new_graph);
-
+        }
+        if (prefix_first) {
+            auto * matched = cann_ctx->graph_lru_cache.cache_list.front();
+            eagle_prepare_prefix_rope(*cann_ctx, prefix_first, matched->prefix_rope, !graph_capture_required);
+        }
+        if (graph_capture_required) {
             // Pre-load rope cache before graph capture.  During capture the
             // stream cannot perform host-to-device memcpy or device memory
             // malloc/free.  Running the full cache init now populates the
             // cache metadata so these branches are skipped during capture,
             // while also warming up the memory pool.
-            for (int i = 0; i < cgraph->n_nodes; i++) {
+            for (int i = 0; !cann_ctx->ae_rope_active && !cann_ctx->prefix_rope_ready && i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (node->op == GGML_OP_ROPE) {
                     ggml_cann_rope_cache_preload(*cann_ctx, node);
@@ -2377,10 +2684,15 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+    if (!use_cann_graph && prefix_first) {
+        eagle_prepare_prefix_rope(*cann_ctx, prefix_first, cann_ctx->prefix_rope_dynamic, false);
+    }
 #else
     bool use_cann_graph = false;
 #endif  // USE_ACL_GRAPH
     evaluate_and_capture_cann_graph(cann_ctx, cgraph, use_cann_graph, graph_capture_required);
+
+    cann_ctx->ae_rope_active = false;
 
     return GGML_STATUS_SUCCESS;
 }
@@ -2399,6 +2711,14 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
  */
 static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     switch (op->op) {
+#ifdef GGML_CANN_PI05_KERNELS
+        case GGML_OP_CUSTOM:
+            return strcmp(op->name, "pi05k_attention_ready") == 0 ||
+                   strcmp(op->name, "pi05k_norm_f16") == 0 || strncmp(op->name, "pi05f_", 6) == 0 ||
+                   strcmp(op->name, "pi05k_ae_pv") == 0 || strcmp(op->name, "pi05k_ae_qk") == 0 ||
+                   strcmp(op->name, "pi05k_kv_append") == 0;
+#endif
+
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:

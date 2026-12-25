@@ -291,7 +291,10 @@ struct ggml_graph_node_properties {
     }
 };
 
+struct eagle_prefix_rope_state;
+
 struct ggml_cann_graph {
+    std::shared_ptr<eagle_prefix_rope_state> prefix_rope;
     ~ggml_cann_graph() {
         if (graph != nullptr) {
             ACL_CHECK(aclmdlRIDestroy(graph));
@@ -299,6 +302,7 @@ struct ggml_cann_graph {
     }
 
     aclmdlRI graph = nullptr;
+    uint64_t graph_uid = 0;
 
     std::vector<ggml_graph_node_properties> ggml_graph_properties;
 
@@ -322,6 +326,7 @@ struct ggml_cann_graph {
     static ggml_cann_graph * create_from_cgraph(ggml_cgraph * cgraph) {
         ggml_cann_graph * new_graph = new ggml_cann_graph();
         new_graph->ggml_graph_properties.resize(cgraph->n_nodes);
+        new_graph->graph_uid = cgraph->uid;
 
         for (int node_idx = 0; node_idx < cgraph->n_nodes; ++node_idx) {
             ggml_tensor * node = cgraph->nodes[node_idx];
@@ -435,10 +440,17 @@ struct ggml_cann_graph_lru_cache {
      * @return true if found; false otherwise.
      */
     bool find_and_move_to_front(ggml_cgraph * cgraph) {
-        for (auto & graph_ptr : this->cache_list) {
-            if (graph_ptr->matches_cgraph(cgraph)) {
-                cache_list.remove(graph_ptr);
-                cache_list.push_front(graph_ptr);
+        static const bool uid_fast = parse_bool(get_env_as_lowercase("EAGLE_GRAPH_UID_FAST").value_or("off"));
+        for (auto it = cache_list.begin(); it != cache_list.end(); ++it) {
+            auto *     graph_ptr = *it;
+            // GGML scheduler assigns a fresh nonzero uid when splitting or
+            // reallocating a graph. Same uid denotes an unchanged allocation.
+            const bool uid_hit   = uid_fast && cgraph->uid != 0 && graph_ptr->graph_uid == cgraph->uid;
+            if (uid_hit || graph_ptr->matches_cgraph(cgraph)) {
+                graph_ptr->graph_uid = cgraph->uid;
+                // splice preserves the list element; remove(reference) then
+                // push_front(reference) used a dangling list-node reference.
+                cache_list.splice(cache_list.begin(), cache_list, it);
                 return true;
             }
         }
@@ -541,6 +553,12 @@ struct ggml_cann_rope_cache {
     bool    is_imrope                  = false;
 };
 
+struct eagle_prefix_rope_state {
+    ggml_cann_rope_cache coefficients;
+    std::vector<uint8_t> config, values;
+    bool                 ready = false;
+};
+
 struct ggml_cann_tensor_cache {
     ~ggml_cann_tensor_cache() {
         if (cache != nullptr) {
@@ -568,6 +586,24 @@ struct ggml_backend_cann_context {
     bool                   async_mode;
     // Rope Cache
     ggml_cann_rope_cache   rope_cache;
+    // AE coefficients must survive intervening VLM execution.
+    std::unique_ptr<ggml_cann_rope_cache>    ae_rope_cache;
+    std::vector<uint8_t>                     ae_rope_values, ae_rope_config;
+    bool                                     ae_rope_active = false, ae_rope_ready = false, ae_rope_previous = false;
+    uint64_t                                 ae_rope_hits = 0, ae_rope_updates = 0;
+    std::shared_ptr<eagle_prefix_rope_state> prefix_rope_dynamic, prefix_rope_active;
+    bool                                     prefix_rope_ready = false;
+
+    ggml_cann_rope_cache & current_rope_cache() {
+        if (ae_rope_active) {
+            return *ae_rope_cache;
+        }
+        if (prefix_rope_active) {
+            return prefix_rope_active->coefficients;
+        }
+        return rope_cache;
+    }
+
     // Constant Pool
     ggml_cann_tensor_cache rms_norm_one_tensor_cache;
     ggml_cann_tensor_cache rms_norm_zero_tensor_cache;
